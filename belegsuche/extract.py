@@ -279,6 +279,10 @@ def _join(*parts: str) -> str:
     return "\n".join(p for p in parts if p.strip())
 
 
+BROKEN_PAGES = "nicht lesbar (PDF beschädigt)"    # Ende des Hinweises auf einzelne kaputte Seiten (siehe report)
+MAX_BROKEN_PAGES = 50                            # mehr davon und mehr als die Hälfte: die Datei gilt als beschädigt
+
+
 def extract_pdf(src: Path | bytes, engine, max_pages: int | None = None,
                 notes: list[str] | None = None) -> list[PageText]:
     """PDF aus einer Datei oder aus Bytes (Mail-Anhang). max_pages: höchstens so viele Seiten (Hinweis in notes)."""
@@ -298,8 +302,19 @@ def extract_pdf(src: Path | bytes, engine, max_pages: int | None = None,
             if notes is not None:
                 notes.append(f"{NOTE_PREFIX} nur die ersten {max_pages} von {total} Seiten eingelesen")
             total = max_pages
+        broken: list[int] = []
         for i in range(total):
-            page = pdf[i]
+            try:
+                page = pdf[i]
+            except pdfium.PdfiumError as e:
+                # Eine einzelne kaputte Seite kostet nicht die lesbaren Seiten der Datei. Andere Fehler (Rendern,
+                # Texterkennung) können vorübergehend sein: sie bleiben Fehler der Datei und werden wiederholt.
+                broken.append(i + 1)
+                if len(broken) == total or (len(broken) > MAX_BROKEN_PAGES and 2 * len(broken) > total):
+                    raise ExtractError(f"PDF beschädigt oder nicht lesbar ({len(broken)} von {total} Seiten: {e})") from e
+                pages.append(PageText(i + 1, "", "text"))
+                _page_done()
+                continue
             try:
                 tp = page.get_textpage()
                 try:
@@ -339,6 +354,10 @@ def extract_pdf(src: Path | bytes, engine, max_pages: int | None = None,
             finally:
                 page.close()
                 _page_done()
+        if broken and notes is not None:
+            more = f" und {len(broken) - 20} weitere" if len(broken) > 20 else ""
+            notes.append(f"{NOTE_PREFIX} {'Seite' if len(broken) == 1 else 'Seiten'} "
+                         f"{', '.join(map(str, broken[:20]))}{more} {BROKEN_PAGES}")
     finally:
         pdf.close()
     return pages
@@ -522,7 +541,7 @@ def extract_full(path: Path, engine, *, known: dict | None = None, safe: bool = 
         return extract_mail(path, engine, known=known, safe=safe, root=root)
     notes: list[str] = []
     if ext in PDF_EXT:
-        return Extracted(extract_pdf(path, engine), notes)
+        return Extracted(extract_pdf(path, engine, notes=notes), notes)
     if ext in IMAGE_EXT:
         return Extracted(extract_image(path, engine, notes), notes)
     if ext in WORD_EXT:

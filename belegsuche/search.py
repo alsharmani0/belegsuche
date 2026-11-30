@@ -40,8 +40,8 @@ from rapidfuzz import fuzz, process
 from rapidfuzz.distance import OSA
 
 from . import db as dbm
-from .normalize import (AMT, HN, ID, ID_SEP_RE, MO, WORD_RE, YR, _compact, _integer_text, amounts, date_spans, dates, fold,
-                        id_tokens_for, ids, is_decimal, street_head, words)
+from .normalize import (AMOUNT_SPACE_RE, AMT, HN, ID, ID_SEP_RE, MO, WORD_RE, YR, _compact, _integer_text, amounts,
+                        date_spans, dates, fold, id_tokens_for, ids, is_decimal, street_head, words)
 from .synonyms import STOPWORDS, load_synonyms
 
 KIND_WEIGHT = {"word": 1.0, "phrase": 1.5, "number": 1.3, "amount": 2.0, "id": 2.2, "date": 1.6}
@@ -56,6 +56,7 @@ BM25_MAX_DF = 20000
 TF_TOP = 300
 OTHER_PAGE_FACTOR = 0.8      # Treffer auf einer benachbarten Seite desselben Dokuments …
 PAGE_WINDOW = 2              # … höchstens so viele Seiten entfernt (Sammel-PDFs sind keine Einheit)
+LETTERLESS_HOUSE = 0.6       # "Weg 12a" gesucht, Beleg nennt "Weg 12"
 PATH_FACTOR = 0.7            # Treffer nur im Ordner-/Dateinamen zählen weniger als im Belegtext
 COMPOUND_FACTOR = 0.9        # "Müllgebühren" gefunden als "Abfallentsorgung … Gebühren" (Teile nah beieinander)
 COMPOUND_FAR, COMPOUND_SPAN = 0.6, 8   # Teile weit auseinander: nur schwacher Hinweis
@@ -185,8 +186,8 @@ class Vocab:
             self.by_len[len(w)].append(w)
         self.sorted_words = sorted(self.words)
         self._blob = "\n" + "\n".join(self.words) + "\n"
-        row = con.execute("SELECT count(*) FROM pages p JOIN files f ON f.id = p.file_id WHERE f.status = 'done'"
-                          ).fetchone()
+        row = con.execute("SELECT count(*) FROM pages p JOIN files f ON f.id = p.file_id"
+                          f" WHERE f.status IN {dbm.SEARCHABLE_SQL}").fetchone()
         self.n_pages = row[0] if row else 0
         self.cache: dict[str, dict[str, float]] = {}
 
@@ -344,6 +345,15 @@ _ORDINALS = {1: ("erste", "ersten", "erstes"), 2: ("zweite", "zweiten", "zweites
              4: ("vierte", "vierten", "viertes"), 5: ("fuenfte", "fuenften", "fuenftes")}
 _ORD_FLOOR_RE = re.compile(rf"(?<![\w])({'|'.join(w for ws in _ORDINALS.values() for w in ws)})\s+{_FLOOR_WORDS}(?![\w])")
 _YEARS_RE = re.compile(r"(?<![\d/.\-])((?:19|20)\d{2})\s?[/\-–]\s?((?:19|20)\d{2}|\d{2})(?![\d/.\-])")
+# IBAN (nur Länder mit reinen Ziffern): im Beleg mal in Vierergruppen, mal zusammengeschrieben
+_IBAN_LEN = {"de": 22, "at": 20, "ch": 21, "li": 21, "be": 16, "dk": 18, "pl": 28, "cz": 24, "es": 24, "pt": 25}
+_IBAN_RE = re.compile("|".join(rf"(?<!\w){cc}\d{{2}}(?:\s?\d){{{n - 4}}}(?!\w)" for cc, n in _IBAN_LEN.items()))
+# "1 234,56" in der Anfrage: am Anfang oder nach einem solchen Wort ein Betrag, sonst eher Nummer + Betrag
+# ("Zähler 16 234,56"). Nach Straße, "Wohnung", "Nr." und Ähnlichem ist die Zahl sicher eine eigene Angabe.
+_AMOUNT_LEAD_RE = re.compile(r"(?:€|\b(?:eur|euro|betrag|summe|gesamt|gesamtbetrag|rechnungsbetrag|endbetrag|zahlbetrag|"
+                             r"brutto|netto|saldo|guthaben|nachzahlung|zahlung|forderung|kosten|preis|ueber|von))[\s:.]*$")
+_OWN_NUMBER_RE = re.compile(rf"(?:{_STREET}|\b(?:wohnung|whg|we|haus|hausnummer|hausnr|nr|nummer|objekt|einheit|"
+                            rf"position|pos|etage|konto|mietkonto|seite|zaehler|zaehlernummer))\.?\s+$")
 _PREFIX_ID_RE = re.compile(r"(?<![\w])([a-z]{1,4})\.?\s+(\d{3,})(?![\w.,/])")
 # Übliche Kürzel vor Nummern (Rechnung, Kunde, Konto, Aktenzeichen …). Andere kurze Wörter ("Dach 800",
 # "Gas 450") bleiben Suchwort + Zahl – außer sie sind in Großbuchstaben getippt ("WEG 1234" wie im Beleg).
@@ -384,14 +394,21 @@ def _address_alts(street: str, num: str, letter: str | None) -> dict[str, float]
     elif street.endswith("str"):
         variants.add(street + "asse")
     alts = {}
+    # "12a" gesucht: Haus 12 ohne Buchstaben (und 12b, dessen Nummer auch 12 ist) bleibt ein schwächerer Treffer
+    plain = LETTERLESS_HOUSE if letter else 1.0
     for v in variants:
-        alts[f"{v} {num}"] = 1.0
-        alts[f"{HN}{v}{int(num)}"] = 1.0       # auch innerhalb eines Bereichs "Weg 7-11"
+        alts[f"{v} {num}"] = plain
+        alts[f"{HN}{v}{int(num)}"] = plain     # auch innerhalb eines Bereichs "Weg 7-11"
         if letter:
-            alts[f"{v} {num}{letter}"] = 1.0
-            alts[f"{v} {num} {letter}"] = 1.0
+            spelled = [v]
+            head = v.removesuffix("strasse").removesuffix("str")
+            if head != v and head:             # "Muster Str. 12a" im Beleg: als Wortfolge, das Token kennt keinen Buchstaben
+                spelled.append(f"{head} {v[len(head):]}")
+            for w in spelled:
+                alts[f"{w} {num}{letter}"] = 1.0
+                alts[f"{w} {num} {letter}"] = 1.0
     alts[num] = 0.3            # Zahl irgendwo anders auf der Seite: nur ein schwacher Hinweis
-    if street.endswith(_AMBIGUOUS_STREET) and len(num) >= 3:
+    if street.endswith(_AMBIGUOUS_STREET) and len(num) >= 3 and not letter:     # mit Buchstabe sicher eine Hausnummer
         for a, w in _number_alts(num).items():
             alts[a] = max(alts.get(a, 0.0), round(0.9 * w, 3))
     return alts
@@ -416,8 +433,40 @@ def _number_alts(t: str) -> dict[str, float]:
     return alts
 
 
-def parse_query(query: str) -> list[Group]:
-    """Zerlegt die Anfrage in Teile – noch ohne Tippfehler-/Wortteil-Erweiterung."""
+def _query_amounts(q: str) -> list[tuple[int, int, list[str], list[str]]]:
+    """Beträge der Anfrage ohne Überlappung: (start, ende, tokens, schwächere tokens).
+
+    "1 234,56" ist ein Betrag, der enthaltene Teil 234,56 nur ein schwächerer Treffer; steht davor ein anderes Wort,
+    ist es umgekehrt. Gilt nur für die Anfrage: im Beleg ist das Leerzeichen fast immer ein Spaltenabstand, dort
+    bleiben beide Lesarten im Index."""
+    out: list[tuple[int, int, list[str], list[str]]] = []
+    unsure = []
+    owner = [-1] * len(q)        # je Zeichen: Nummer des Betrags in out, der es schon belegt
+    begin = len(q) - len(q.lstrip())
+    for s, e, toks in sorted(amounts(q), key=lambda x: x[0] - x[1]):           # die längste Fundstelle zuerst
+        if AMOUNT_SPACE_RE.fullmatch(q, s, e):
+            before = q[max(0, s - 40):s]
+            if q[s] == "0" or _OWN_NUMBER_RE.search(before):
+                continue
+            if s > begin and not _AMOUNT_LEAD_RE.search(before):
+                unsure.append((s, e, toks))
+                continue
+        taken = set(owner[s:e])
+        if taken == {-1}:
+            owner[s:e] = [len(out)] * (e - s)
+            out.append((s, e, toks, []))
+        elif -1 not in taken and len(taken) == 1:              # ganz in einem längeren Betrag enthalten
+            out[taken.pop()][3].append(toks[0])
+    for s, e, toks in unsure:
+        for i in set(owner[s:e]) - {-1}:
+            out[i][3].append(toks[0])
+    return sorted(out, key=lambda x: x[0])
+
+
+def parse_query(query: str, iban: bool = True) -> list[Group]:
+    """Zerlegt die Anfrage in Teile – noch ohne Tippfehler-/Wortteil-Erweiterung.
+
+    iban=False: eine IBAN nicht als Ganzes, sondern in den getippten Teilen suchen."""
     groups: list[Group] = []
     q = fold(query.translate(_QUOTES))
     # Normalisierung kann die Länge ändern (Ä -> ae, ß -> ss).
@@ -441,16 +490,22 @@ def parse_query(query: str) -> list[Group]:
             add(Group(m.group(1), "phrase", {" ".join(ws): 1.0}), m.start(), m.end())
     q = re.sub(r'"[^"]*"', lambda m: " " * len(m.group()), q)
     q = q.replace('"', " ")
+    for m in (_IBAN_RE.finditer(q) if iban else ()):
+        compact = re.sub(r"\s", "", m.group())
+        grouped = " ".join(compact[i:i + 4] for i in range(0, len(compact), 4))
+        typed = " ".join(words(m.group()))     # auch genau so gruppiert, wie sie getippt (aus dem Beleg kopiert) ist
+        add(Group(compact, "id", {compact: 1.0, f"{ID}{compact}": 1.0, grouped: 1.0, typed: 1.0}), m.start(), m.end())
+        q = _mask(q, m.start(), m.end())
     for s, e, toks in dates(q):
         if q[s:e].strip() == "":
             continue
         alts = {toks[0]: 1.0, toks[1]: 0.35} if toks[0].startswith("0dt") else {toks[0]: 1.0}
         add(Group(q[s:e].strip(), "date", alts), s, e)
         q = _mask(q, s, e)
-    for s, e, toks in amounts(q):
+    for s, e, toks, weaker in _query_amounts(q):
         if q[s:e].strip() == "":
             continue
-        alts = {toks[0]: 1.0}
+        alts = {t: 0.5 for t in weaker} | {toks[0]: 1.0}
         if len(toks) > 1 and toks[0].endswith("c00"):
             alts[toks[1]] = 0.9
         group = Group(q[s:e].strip(), "amount", alts)
@@ -830,6 +885,12 @@ def _group_score(g: Group, btoks: set[str], ptoks: set[str], padded: str, ppadde
     return w, t
 
 
+def _is_hit(g: Group, w: float) -> bool:
+    """Zählt der Anfrageteil als enthalten? Ein anderer Tag desselben Monats oder nur ein Teilbetrag ist zwar ein
+    (schwacher) Treffer, aber nicht das Gesuchte."""
+    return w > (0.5 if g.kind in ("amount", "date") else 0.0)
+
+
 def _min_span(lists: list[list[int]]) -> int:
     """Kleinster Abstand (in Wörtern), der aus jeder Liste eine Position enthält."""
     heap = [(lst[0], i, 0) for i, lst in enumerate(lists)]
@@ -977,7 +1038,6 @@ class Searcher:
     def _prepare(self, con, parsed: list[Group]) -> tuple[list[Group], list[str], Vocab]:
         vocab = self.vocab(con)
         groups = expand(parsed, vocab, self.synonyms)
-        n = max(vocab.n_pages, 1)
         unknown, live = [], []
         for g in groups:
             _prune_unknown(g, vocab)
@@ -986,6 +1046,9 @@ class Searcher:
             if g.df == 0:
                 unknown.append(g.label)
                 continue
+            # Der Wortschatz kann älter sein als der Index (laufendes Einlesen): nie weniger Seiten als Treffer
+            # annehmen, sonst würde das Gewicht negativ
+            n = max(vocab.n_pages, g.df, 1)
             idf = math.log((n + 1) / (g.df + 1)) / math.log(n + 1) if n > 1 else 1.0
             g.importance = KIND_WEIGHT[g.kind] * (0.4 + idf) * g.factor
             g.compile()
@@ -1135,6 +1198,10 @@ class Searcher:
         if not parsed:
             return SearchResponse(query, [], [], 0, 0.0, query_without_unknown=query)
         live, unknown, _ = self._prepare(con, parsed)
+        if any(_IBAN_RE.fullmatch(label) for label in unknown):
+            # Als Ganzes steht die IBAN in keinem Beleg (z. B. in Zweiergruppen gedruckt): in ihren Teilen suchen
+            parsed = parse_query(query, iban=False)
+            live, unknown, _ = self._prepare(con, parsed)
         query_terms, query_without_unknown = _query_terms(query, unknown, parsed)
         if not live:
             return SearchResponse(query, [], unknown, 0, (time.time() - t0) * 1000,
@@ -1176,7 +1243,8 @@ class Searcher:
                     " f.mtime, f.status, f.kind, f.root_id, r.path AS root"
                     " FROM pages p JOIN files f ON f.id = p.file_id JOIN roots r ON r.id = f.root_id"
                     # geänderte Dateien warten auf das Neu-Einlesen: bis dahin mit dem bisherigen Text finden
-                    f" WHERE f.status IN {dbm.SEARCHABLE_SQL} AND p.id IN ({','.join('?' * len(ids_))})", ids_):
+                    # (+ vor f.status: sonst läuft SQLite über den Statusindex durch alle Dateien statt über die Seiten)
+                    f" WHERE +f.status IN {dbm.SEARCHABLE_SQL} AND p.id IN ({','.join('?' * len(ids_))})", ids_):
                 meta[r["pid"]] = r
         by_file: dict[int, list[int]] = defaultdict(list)
         for rid in pages:
@@ -1252,8 +1320,6 @@ class Searcher:
                 order.append(groups_by_sha[sha])
             if target is not None:
                 preferred.setdefault(id(groups_by_sha[sha]), target[1])
-        limited = limited or len(order) > TF_TOP
-        order = order[:TF_TOP]
 
         # Die Hauptkopie anhand der unveränderten Dateigewichte wählen. Der folgende Nähebonus
         # sortiert die ganze Gruppe und darf einen gleich guten eigenständigen Beleg nicht verdrängen.
@@ -1279,8 +1345,9 @@ class Searcher:
         tf_scores = []
         for grp in order:
             ws, terms, padded, ptoks = pages[grp[0][2]]
-            grp[0][0] += PROX_BONUS * _proximity(padded, [t for w, t in zip(ws, terms) if w]) \
-                * sum(1 for w in ws if w) / n_live
+            if n_live > 1:
+                grp[0][0] += PROX_BONUS * _proximity(padded, [t for w, t in zip(ws, terms) if w]) \
+                    * sum(1 for w in ws if w) / n_live
             n_toks = padded.count(" ")
             tf_score = 0.0
             for g, w, t in zip(live, ws, terms):
@@ -1296,7 +1363,10 @@ class Searcher:
                                                                 meta[x[0][0][2]]["kind"] == "mail",
                                                                 -(meta[x[0][0][2]]["mtime"] or 0),
                                                                 x[0][0][1]))
-        order = [grp for grp, _ in ranked]
+        # Erst nach der endgültigen Rangfolge kürzen: sonst entschiede bei gleich gut passenden Belegen die Datei-ID
+        limited = limited or len(ranked) > TF_TOP
+        order = [grp for grp, _ in ranked[:TF_TOP]]
+        main_of = {id(grp): main_of[id(grp)] for grp in order}
 
         # 6. Titel über Seitengrenzen unterscheiden, Textausschnitte nur für die aktuelle Seite laden.
         hints = _folder_hints([(main[1], meta[main[2]]["root"], meta[main[2]]["relpath"])
@@ -1344,8 +1414,8 @@ class Searcher:
             hit = Hit(
                 file_id=fid, relpath=m["relpath"], root=m["root"], filename=filename, folder=folder,
                 page_no=m["page_no"], pages=m["pages"] or 1, score=round(score, 4), snippet_html=snip_h,
-                snippet_text=snip_t, matched=[g.label for g, w in zip(live, W) if w > 0],
-                missing=[g.label for g, w in zip(live, W) if w == 0],
+                snippet_text=snip_t, matched=[g.label for g, w in zip(live, W) if _is_hit(g, w)],
+                missing=[g.label for g, w in zip(live, W) if not _is_hit(g, w)],
                 # Mail: nur die Fundseite zählt (ein Foto im Anhang macht den PDF-Anhang daneben nicht zum Scan)
                 ocr=(m["source"] or "text") != "text" if m["kind"] == "mail" else bool(m["ocr_pages"]),
                 available=available(m), outdated=m["status"] != "done",

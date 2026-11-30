@@ -3,6 +3,37 @@
 Bedienung und Messbefehle stehen in der [README](../README.md). Die früheren Messwerte sind unten
 getrennt aufgeführt: Die beiden alten Fragenlisten sind kein Blindtest für den aktuellen Code.
 
+## Suche: Hausnummer, IBAN, Betrag, Rangfolge, Tempo (30.11.2026)
+
+Ohne Änderung am Indexformat; gilt sofort für einen vorhandenen Index.
+
+- **Hausnummer mit Buchstabe:** „Weg 12a“ wertet Belege mit „Weg 12“ oder „Weg 12b“ nur noch mit 0,6. Vorher
+  zählten sie voll. Auf dem echten Index nannte Platz 1 in 16 von 40 solchen Suchen die Adresse nicht, jetzt in 1.
+  Grenze: In einer Aufzählung („Weg 10, 12a“) kennt der Index den Buchstaben nicht, dort zählt auch 12a nur mit 0,6.
+- **IBAN:** In Vierergruppen und zusammengeschrieben gilt als dieselbe Nummer (DE, AT, CH, LI, BE, DK, PL, CZ, ES, PT).
+  Vorher fand die jeweils andere Schreibweise 2 bzw. 11 von 40 Belegen, jetzt jeweils 40. Steht die IBAN als Ganzes in
+  keinem Beleg, wird sie wie bisher in ihren getippten Teilen gesucht.
+- **Betrag mit Leerzeichen:** „1 234,56“ am Anfang der Suche oder nach „EUR“, „Summe“ und Ähnlichem ist ein Betrag; der
+  enthaltene Teil 234,56 bleibt ein schwächerer Treffer. Nach einem anderen Wort („Zähler 16 234,56“) ist es umgekehrt,
+  nach Straße, „Wohnung“ oder „Nr.“ gilt die Zahl davor als eigene Angabe. Im Index bleiben beide
+  Lesarten stehen: In digitalen PDFs ist das Leerzeichen dort fast immer ein Spaltenabstand (7.528 von 7.536
+  gemessenen Stellen), „der längste Betrag gewinnt“ würde echte Beträge aus der Suche nehmen.
+- **Nicht enthalten:** Ein Teilbetrag oder ein anderer Tag desselben Monats ist ein schwacher Treffer und steht jetzt
+  unter „nicht enthalten“ statt als gefunden.
+- **Rangfolge:** Auf 300 Gruppen gekürzt wird erst nach der endgültigen Sortierung. Vorher entschied bei gleich gut
+  passenden Belegen die Datei-ID. Von 35 Testsuchen ändert sich bei 3 der erste Platz.
+- **Laufendes Einlesen:** Ein Wortschatz, der älter ist als der Index, führt nicht mehr zum Abbruch der Suche. Wartende
+  Dateien zählen als durchsuchbare Seiten mit.
+- **Tempo:** SQLite sucht die Seitendaten über die Seiten statt über den Statusindex durch alle Dateien.
+- **PDF mit einzelnen kaputten Seiten:** Lassen sich Seiten nicht laden, werden die übrigen eingelesen; der Bericht nennt
+  die kaputten, auch in Mail-Anhängen. Ist keine Seite lesbar, oder sind es mehr als 50 kaputte und mehr als die Hälfte,
+  bleibt die Datei ein Fehler. Fehler beim Rendern oder Lesen der Textebene können vorübergehend sein: Sie bleiben Fehler
+  der Datei und werden wiederholt. Bereits als Fehler gemeldete Dateien liest
+  `belegsuche index --fehler-wiederholen`.
+
+Nachweise: `tests/test_suche_paket1.py`. Gegenprobe mit zufälligen Belegen: 960 Suchen gleich oder besser als vorher,
+292 Vergleiche der gekürzten mit der vollständigen Rangfolge ohne Abweichung.
+
 ## Vermerke im Mailkopf (21.11.2026)
 
 - **Gesendet statt Entwurf:** Das DOMUS-CRM legt auch seine gesendeten Mails mit `X-Unsent: 1` ab und vermerkt

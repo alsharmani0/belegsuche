@@ -8,6 +8,7 @@ import unicodedata
 from pathlib import Path
 
 from . import db as dbm
+from .extract import BROKEN_PAGES, NOTE_PREFIX
 
 LOW_CONF = 0.5
 
@@ -180,6 +181,11 @@ def build_report(con) -> dict:
                                        "WHERE t.retryable=1 AND f.status='done' ORDER BY t.file_id,t.part_no"):
             retry_parts.setdefault(fid, []).append(number)
     r["retryable_mail_parts"] = sum(map(len, retry_parts.values()))
+    broken_parts: dict[int, list[str]] = {}      # Mail-Anhang mit einzelnen kaputten PDF-Seiten
+    for fid, number, note in con.execute("SELECT t.file_id, t.part_no, t.note FROM parts t JOIN files f ON f.id = t.file_id"
+                                         " WHERE f.status = 'done' AND t.note LIKE ? ORDER BY t.file_id, t.part_no",
+                                         (f"%{BROKEN_PAGES}%",)):
+        broken_parts.setdefault(fid, []).append(f"Anhang {number}: {note.removeprefix(NOTE_PREFIX).strip()}")
 
     # Auffällige Scan-Seiten je Datei: leer (vermutlich Rückseite) oder unsicher erkannt
     blank: dict[int, list[int]] = {}
@@ -210,7 +216,7 @@ def build_report(con) -> dict:
         " OR (f.status = 'done' AND (f.text_chars = 0 OR f.error IS NOT NULL))")}
     rows = dict(notes)
     # in Blöcken abfragen: mehr IDs als SQLite-Variablen erlaubt ("too many SQL variables")
-    extra_ids = list((set(blank) | set(low) | set(retry_parts)) - set(notes))
+    extra_ids = list((set(blank) | set(low) | set(retry_parts) | set(broken_parts)) - set(notes))
     for chunk in range(0, len(extra_ids), 900):
         ids_ = extra_ids[chunk:chunk + 900]
         rows.update({row["id"]: row for row in con.execute(
@@ -230,6 +236,7 @@ def build_report(con) -> dict:
             if fid in retry_parts:
                 parts.append(f"Anhang {_pages_list(retry_parts[fid])} vorübergehend nicht lesbar "
                              "(index --fehler-wiederholen)")
+            parts += broken_parts.get(fid, [])
             if row["text_chars"] == 0:
                 parts.append("kein Text erkannt")
             if fid in low:

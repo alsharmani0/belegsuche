@@ -23,7 +23,7 @@ Mit ⌘ K springt man ins Suchfeld, mit Esc zurück zur Ordnerübersicht.*
   (`~/Library/Application Support/Belegsuche/index.db`), nicht im durchsuchten Ordner.
 - **Für deutsche Belege gebaut**: `1.234,56 €` = `1234,56` · `RE-2021/00487` = `2021-00487` = `RE 2021 00487` ·
   `Müller` = `Mueller` · `Musterstraße` = `Musterstr.` · `Heizung` findet `Heizungswartung` ·
-  `Hausmeister` findet `Hauswart` · Tippfehler wie `Schornsteinfger` werden toleriert.
+  `Hausmeister` findet `Hauswart` · eine IBAN in Vierergruppen = zusammengeschrieben · Tippfehler wie `Schornsteinfger` werden toleriert.
 - **Trefferliste.** Die Suche zeigt zunächst bis zu 30 Treffer. Mit „Weitere Treffer anzeigen“ lässt sich
   die Liste verlängern. Gleichnamige Dateien tragen den unterscheidenden Ordner im Titel. Weitere Ablageorte
   lassen sich am Treffer aufklappen. Ist ein Ordner offline, aktualisiert „Erneut prüfen“ nach dem Anschließen
