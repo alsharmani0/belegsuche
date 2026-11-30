@@ -37,7 +37,7 @@ def test_cli_exposes_retryable_part_and_clears_hint_after_recovery(tmp_path, cap
     assert cli.main(["bericht"]) == 0
     report = capsys.readouterr().out
     assert "Vorübergehende Anhangfehler: 1" in report and "Anhang 1 vorübergehend nicht lesbar" in report
-    monkeypatch.setattr("belegsuche.ocr.make_engine", lambda _: BytesEngine())
+    monkeypatch.setattr("belegsuche.indexer._ready_engine", lambda _: BytesEngine())
     assert cli.main(["index", str(root), "--parallel", "1", "--fehler-wiederholen"]) == 0
     capsys.readouterr()
     assert cli.main(["bericht"]) == 0

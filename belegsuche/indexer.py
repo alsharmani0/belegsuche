@@ -21,7 +21,7 @@ import stat
 import time
 import unicodedata
 import weakref
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from multiprocessing.context import SpawnContext, SpawnProcess
 from pathlib import Path
@@ -42,6 +42,12 @@ BUMP_EVERY_SECONDS = 60      # … oder so vielen Sekunden
 MAX_TASKS_PER_WORKER = 50    # Arbeitsprozess danach neu starten (gibt Speicher von Vision/pdfium sicher frei)
 STALL_TIMEOUT = 600          # Sekunden ohne fertige Seite -> Datei hängt (pdfium/Vision), Arbeitsprozess wird beendet
 STALL_TIMEOUT_RETRY = 120    # zweiter Versuch einer hängenden Datei, allein: so lange dauert keine einzelne Seite
+OCR_PROBE_TIMEOUT = 300      # Sekunden für die Probe der Texterkennung in einem Arbeitsprozess
+OCR_PROBE_ATTEMPTS = 3       # so oft darf die Probe nacheinander scheitern, dann gilt sie als ausgefallen
+PROBE_SUFFIX = ".probe"      # Markierung: dieser Arbeitsprozess probiert gerade die Texterkennung aus
+SETTLE_SECONDS = 30          # gerade erst geschriebene Dateien (laufendes Kopieren) erst beim nächsten Lauf vergleichen
+COMPARE_CHUNK = 500          # so viele Dateien mit neuer Änderungskennung am Stück vergleichen
+SF_DATALESS = 0x40000000     # macOS: Inhalt liegt nur in der Cloud – nicht zum Vergleichen herunterladen
 HANG_LOG = "zeitlimit.log"   # Stapelspuren hängender Dateien, neben der Index-Datei (zur Fehlersuche)
 ROOT_LOST_MSG = ("Ordner nicht mehr erreichbar (SSD getrennt?) – Einlesen angehalten. "
                  "Nach dem Anschließen erneut starten.")
@@ -307,8 +313,12 @@ class ScanStats:
     renamed: int = 0             # … davon (oder von früher) nach dem Verarbeiten als umbenannt/verschoben erkannt
     unsupported: int = 0
     reactivated: int = 0         # bisher „nicht unterstützt“, jetzt lesbar (E-Mail, Word) -> wieder offen
+    rechecked: int = 0           # gleiche Größe und Zeit, aber neue Änderungskennung -> Inhalt verglichen
+    unsettled: int = 0           # … gerade erst geschrieben, wird beim nächsten Lauf verglichen
     dir_errors: list[str] = field(default_factory=list)
-    _held_back_paths: set[str] = field(default_factory=set, repr=False)
+    # Einträge, über deren Datei dieser Durchgang nichts Sicheres weiß (zurückgehalten, Ordner oder Datei nicht
+    # lesbar): sie bleiben, wie sie sind, und werden auch nicht verarbeitet
+    _protected_ids: set[int] = field(default_factory=set, repr=False)
 
 
 def _delete_fts_for_file(con, file_id: int) -> None:
@@ -317,6 +327,67 @@ def _delete_fts_for_file(con, file_id: int) -> None:
 
 # Hinweise (z. B. "nur die ersten 1000 Seiten") bleiben stehen, bis die Datei neu eingelesen ist
 _KEEP_NOTE = f"error=CASE WHEN error LIKE '{NOTE_PREFIX}%' THEN error END"
+
+
+def _change_mark(s: os.stat_result) -> int:
+    """Änderungskennung einer Datei: ctime setzt das System selbst, sie lässt sich beim Kopieren nicht mitnehmen. Auf
+    exFAT und FAT ist sie nur die Änderungszeit, dort unterscheidet der Anlagezeitpunkt eine neue Kopie."""
+    return s.st_ctime_ns + int(getattr(s, "st_birthtime", 0) * 1e9)
+
+
+def _file_key(s: os.stat_result) -> str:
+    """Kennung der Datei im Dateisystem; bleibt beim Umbenennen und Verschieben auf demselben Laufwerk gleich."""
+    return f"{s.st_dev}:{s.st_ino}"
+
+
+def _dataless(s: os.stat_result) -> bool:
+    return bool(getattr(s, "st_flags", 0) & SF_DATALESS)
+
+
+def _fold(relpath: str) -> str:
+    """Gleichwertige Schreibweisen eines Pfads (Groß/Klein, zerlegte Umlaute) auf eine Form bringen."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", relpath).casefold())
+
+
+def _reopen(con, row, rel: str, kind: str, s: os.stat_result, now: float, keep_note: bool = True) -> None:
+    """Bekannte Datei wieder als offen markieren (wieder da, geändert, jetzt unterstützt)."""
+    con.execute("UPDATE files SET kind=?, size=?, mtime=?, change_mark=?, file_key=?, status='pending', attempts=0,"
+                f" failed_sha=NULL, {_KEEP_NOTE if keep_note else 'error=NULL'}, seen_at=? WHERE id=?",
+                (kind, s.st_size, s.st_mtime, _change_mark(s), _file_key(s), now, row["id"]))
+    if row["status"] == "error":
+        _restore_search_rows(con, row["id"], rel)
+
+
+def _restore_search_rows(con, file_id: int, relpath: str) -> None:
+    """Offene Dateien gelten mit ihrem bisherigen Text als durchsuchbar; ein Fehler hatte die Suchzeilen entfernt."""
+    if _has_pages(con, file_id):
+        dbm.index_file_text(con, file_id, relpath)
+        dbm.bump_generation(con)
+
+
+def _compare_content(con, rows: list[tuple], st_: ScanStats, now: float) -> None:
+    """Dateien mit gleicher Größe und Änderungszeit, aber neuer (oder noch nicht gemerkter) Änderungskennung: neu
+    kopiert oder nur angefasst (geöffnet, umbenannt, Etikett)? Entscheidet der Inhalt: fertige Dateien werden nur
+    neu gelesen, fehlerhafte nur erneut versucht, wenn er ein anderer ist. Im Zweifel beim nächsten Abgleich."""
+    for row, rel, full, kind, s in rows:
+        known = row["sha256"] if row["status"] == "done" else row["failed_sha"]
+        try:
+            if _dataless(os.lstat(full)):
+                continue                    # inzwischen in die Cloud ausgelagert
+            same = known is not None and sha256_file(full) == known
+            if _file_signature(os.lstat(full)) != _file_signature(s):
+                continue
+        except OSError as e:
+            st_.dir_errors.append(f"{full}: {e.strerror}")
+            continue
+        st_.rechecked += 1
+        if same:
+            con.execute("UPDATE files SET change_mark=?, file_key=? WHERE id=?", (_change_mark(s), _file_key(s), row["id"]))
+        else:
+            _reopen(con, row, rel, kind, s, now)
+            st_.changed += 1
+    rows.clear()
+    con.commit()
 
 
 def scan_root(con, root_id: int, root_path: str, confirm_missing: bool = False,
@@ -328,9 +399,18 @@ def scan_root(con, root_id: int, root_path: str, confirm_missing: bool = False,
         return st_
     now = time.time()
     known = {r["relpath"]: r for r in con.execute(
-        "SELECT id, relpath, kind, size, mtime, status FROM files WHERE root_id = ?", (root_id,))}
+        "SELECT id, relpath, size, mtime, change_mark, file_key, status, sha256, failed_sha, held_id FROM files"
+        " WHERE root_id = ?", (root_id,))}
+    # Höchste Dateinummer vor diesem Durchgang – nach einem Abbruch die vor dem abgebrochenen: was er schon angelegt
+    # hat, zählt bei der Löschsicherung nicht zum bisherigen Bestand
+    base_key, renamed_key = f"scan_base:{root_id}", f"held_renamed:{root_id}"
+    last_id = int(dbm.get_meta(con, base_key) or dbm.get_meta(con, "file_id_highwater", "0"))
+    dbm.set_meta(con, base_key, str(last_id))
+    con.commit()
     seen: set[str] = set()
     error_dirs: list[str] = []
+    recheck: list[tuple] = []
+    next_notice = 2000
 
     def onerror(err: OSError):
         error_dirs.append(os.path.relpath(err.filename, root_path) if err.filename else "?")
@@ -350,6 +430,11 @@ def scan_root(con, root_id: int, root_path: str, confirm_missing: bool = False,
                 st_.dir_errors.append(f"{full}: {e.strerror}")
                 # Ein aufgelisteter, vorübergehend nicht lesbarer Eintrag ist kein Löschungsnachweis.
                 seen.add(rel)
+                error_dirs.append(rel)       # es kann auch ein Ordner sein, den os.walk nicht als solchen erkannte
+                continue
+            if stat.S_ISDIR(s.st_mode):      # os.walk konnte den Eintrag nicht bestimmen und ging nicht hinein
+                st_.dir_errors.append(f"{full}: Ordner konnte nicht durchgegangen werden")
+                error_dirs.append(rel)
                 continue
             if not stat.S_ISREG(s.st_mode):
                 continue
@@ -361,10 +446,10 @@ def scan_root(con, root_id: int, root_path: str, confirm_missing: bool = False,
             if row is None:
                 status = "pending" if kind != "unsupported" else "skipped"
                 con.execute(
-                    "INSERT INTO files(id, root_id, relpath, ext, kind, size, mtime, status, error, seen_at)"
-                    " VALUES ((SELECT CAST(value AS INTEGER)+1 FROM meta WHERE key='file_id_highwater'),"
-                    " ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (root_id, rel, ext, kind, s.st_size, s.st_mtime, status,
+                    "INSERT INTO files(id, root_id, relpath, ext, kind, size, mtime, change_mark, file_key, status, error,"
+                    " seen_at) VALUES ((SELECT CAST(value AS INTEGER)+1 FROM meta WHERE key='file_id_highwater'),"
+                    " ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (root_id, rel, ext, kind, s.st_size, s.st_mtime, _change_mark(s), _file_key(s), status,
                      "Dateityp nicht unterstützt" if kind == "unsupported" else None, now))
                 if kind == "unsupported":
                     st_.unsupported += 1
@@ -372,57 +457,106 @@ def scan_root(con, root_id: int, root_path: str, confirm_missing: bool = False,
                     st_.new += 1
             else:
                 changed = row["size"] != s.st_size or row["mtime"] != s.st_mtime
+                # Beim erneuten Kopieren bleiben Größe und Änderungszeit oft gleich. Nur in der Cloud liegende Dateien
+                # nicht zum Vergleichen laden.
+                touched = (row["change_mark"] != _change_mark(s) and row["status"] in ("done", "error")
+                           and not _dataless(s))
                 if kind == "unsupported":
-                    con.execute("UPDATE files SET size=?, mtime=?, status='skipped', seen_at=? WHERE id=?",
-                                (s.st_size, s.st_mtime, now, row["id"]))
+                    con.execute("UPDATE files SET size=?, mtime=?, change_mark=?, file_key=?, status='skipped', seen_at=?"
+                                " WHERE id=?",
+                                (s.st_size, s.st_mtime, _change_mark(s), _file_key(s), now, row["id"]))
                     st_.unsupported += 1
                 elif row["status"] == "skipped":
                     # früher nicht unterstützt (E-Mail, Word), jetzt lesbar: auch unverändert wieder einlesen
-                    con.execute("UPDATE files SET kind=?, size=?, mtime=?, status='pending', attempts=0, error=NULL,"
-                                " seen_at=? WHERE id=?", (kind, s.st_size, s.st_mtime, now, row["id"]))
+                    _reopen(con, row, rel, kind, s, now, keep_note=False)
                     st_.reactivated += 1
                 elif row["status"] == "missing":
-                    con.execute(f"UPDATE files SET kind=?, size=?, mtime=?, status='pending', attempts=0, {_KEEP_NOTE},"
-                                " seen_at=? WHERE id=?", (kind, s.st_size, s.st_mtime, now, row["id"]))
+                    _reopen(con, row, rel, kind, s, now)
                     st_.restored += 1
                 elif changed:
-                    con.execute(f"UPDATE files SET kind=?, size=?, mtime=?, status='pending', attempts=0, {_KEEP_NOTE},"
-                                " seen_at=? WHERE id=?", (kind, s.st_size, s.st_mtime, now, row["id"]))
+                    _reopen(con, row, rel, kind, s, now)
                     st_.changed += 1
-                else:
+                elif touched:
                     con.execute("UPDATE files SET seen_at=? WHERE id=?", (now, row["id"]))
+                    if 0 <= time.time_ns() - max(s.st_ctime_ns, int(getattr(s, "st_birthtime", 0) * 1e9)) \
+                            < SETTLE_SECONDS * 1e9:
+                        st_.unsettled += 1
+                    else:
+                        recheck.append((row, rel, full, kind, s))
+                elif row["status"] in ("pending", "processing") and row["change_mark"] not in (None, _change_mark(s)):
+                    # ausgetauscht oder angefasst, seit der letzte Versuch begann: frühere Abstürze zählen nicht weiter
+                    _reopen(con, row, rel, kind, s, now)
+                else:
+                    con.execute("UPDATE files SET change_mark=coalesce(?, change_mark), file_key=?, seen_at=? WHERE id=?",
+                                (None if row["status"] in ("done", "error") else _change_mark(s), _file_key(s), now,
+                                 row["id"]))
+                if row["held_id"] is not None:
+                    con.execute("UPDATE files SET held_id=NULL WHERE id=?", (row["id"],))
+                if len(recheck) >= COMPARE_CHUNK:
+                    _compare_content(con, recheck, st_, now)
+                    if st_.rechecked >= next_notice:
+                        log(f"   {st_.rechecked} Dateien mit neuer Änderungskennung am Inhalt verglichen …")
+                        next_notice += 10000
             batch += 1
             if batch % 2000 == 0:
                 con.commit()
     con.commit()
+    _compare_content(con, recheck, st_, now)
 
     gone = [r for rel, r in known.items() if rel not in seen and r["status"] != "missing"]
-    # Dateien unter Ordnern, die nicht gelesen werden konnten, gelten nicht als verschwunden
+    # Was sich nicht prüfen ließ (auch unter einer anderen Schreibweise), gilt nicht als verschwunden und wird auch
+    # nicht verarbeitet
     if error_dirs:
-        prefixes = tuple(d.rstrip("/") + "/" for d in error_dirs if d not in (".", "?"))
-        if "." in error_dirs or "?" in error_dirs:
-            gone = []
-        else:
-            gone = [r for r in gone if not r["relpath"].startswith(prefixes)]
-    alive = sum(1 for r in known.values() if r["status"] != "missing")
+        whole = "." in error_dirs or "?" in error_dirs
+        paths = {_fold(d) for d in error_dirs}
+        prefixes = tuple(d.rstrip("/") + "/" for d in paths)
+        st_._protected_ids.update(
+            r["id"] for rel, r in known.items()
+            if (whole and rel not in seen) or (f := _fold(rel)) in paths or f.startswith(prefixes))
+        gone = [r for r in gone if r["id"] not in st_._protected_ids]
+    # Schon zurückgehalten: Maßstab bleibt der damalige Bestand. Seitdem Dazugekommenes zählt nicht mit (sonst höbe
+    # schon der zweite Lauf die Löschsicherung auf), nachweislich Umbenanntes gilt als vorhanden.
+    held = [r for r in gone if r["held_id"] is not None]
+    base = min([last_id, *(r["held_id"] for r in held)])
+    total = sum(1 for r in known.values() if r["status"] != "missing")
+    checked = [r for r in known.values() if r["status"] != "missing" and r["id"] not in st_._protected_ids]
+    old = sum(1 for r in checked if r["id"] <= base) + (int(dbm.get_meta(con, renamed_key) or 0) if held else 0)
+    old_gone = sum(1 for r in gone if r["id"] <= base)
+    too_many = total >= 20 and (len(gone) > MISSING_SAFETY_RATIO * len(checked)
+                                or old_gone > MISSING_SAFETY_RATIO * old)
     if gone and st_.seen == 0 and not confirm_missing:
         # Ordner ist da, aber leer: typischer leerer Einhängepunkt einer nicht angeschlossenen SSD
         st_.missing_held_back = len(gone)
-        st_._held_back_paths.update(r["relpath"] for r in gone)
-        log(f"Achtung: {root_path} ist leer, bekannt sind {alive} Dateien – vermutlich ist die SSD nicht richtig "
+        st_._protected_ids.update(r["id"] for r in gone)
+        log(f"Achtung: {root_path} ist leer, bekannt sind {total} Dateien – vermutlich ist die SSD nicht richtig "
             "angeschlossen. Nichts wurde als gelöscht markiert. Falls der Ordner wirklich geleert wurde: "
             "erneut mit --fehlende-bestaetigen starten.")
         gone = []
-    if gone and alive >= 20 and len(gone) > MISSING_SAFETY_RATIO * alive and not confirm_missing:
+    if gone and too_many and not confirm_missing:
         st_.missing_held_back = len(gone)
-        st_._held_back_paths.update(r["relpath"] for r in gone)
-        log(f"Achtung: {len(gone)} von {alive} bekannten Dateien fehlen in {root_path}. "
+        st_._protected_ids.update(r["id"] for r in gone)
+        # über Läufe hinweg nur Einträge mit Text, der sonst verloren ginge – alle anderen ließen sich auch nie zuordnen
+        con.executemany("UPDATE files SET held_id=coalesce(held_id, ?) WHERE id=?",
+                        [(last_id, r["id"]) for r in gone
+                         if r["sha256"] is not None and r["status"] in dbm.SEARCHABLE_STATUS])
+        log(f"Achtung: {len(gone)} von {total} bekannten Dateien fehlen in {root_path}. "
             "Das sieht nach einem falschen oder unvollständigen Ordner aus – nichts wurde als gelöscht markiert. "
             "Falls die Dateien wirklich weg sind: erneut mit --fehlende-bestaetigen starten.")
         gone = []
+    if held and gone and not confirm_missing:
+        # wieder die Mehrheit da: was nur umbenannt ist, wartet weiter, bis es unter dem neuen Namen eingelesen ist
+        here = {k for (k,) in con.execute("SELECT file_key FROM files WHERE root_id=? AND seen_at=?", (root_id, now))}
+        moved = {r["id"] for r in held if r["file_key"] is not None and r["file_key"] in here}
+        st_._protected_ids.update(moved)
+        gone = [r for r in gone if r["id"] not in moved]
+        if moved:
+            log(f"   {len(moved)} umbenannte Datei(en) warten darauf, unter dem neuen Namen eingelesen zu werden")
+    if not held:
+        con.execute("DELETE FROM meta WHERE key=?", (renamed_key,))
+    con.execute("DELETE FROM meta WHERE key=?", (base_key,))
     for r in gone:
         _delete_fts_for_file(con, r["id"])
-        con.execute("UPDATE files SET status='missing' WHERE id=?", (r["id"],))
+        con.execute("UPDATE files SET status='missing', held_id=NULL WHERE id=?", (r["id"],))
     st_.missing = len(gone)
     if gone:
         dbm.bump_generation(con)
@@ -585,6 +719,9 @@ class ProcessStats:
     pages: int = 0
     ocr_pages: int = 0
     skipped_offline: int = 0
+    protected: int = 0           # offen, aber vom Abgleich nicht prüfbar (zurückgehalten, Ordner nicht lesbar)
+    ocr_off: str | None = None   # Grund, aus dem die Texterkennung in diesem Lauf nicht arbeitet …
+    ocr_waiting: int = 0         # … und so viele Dateien brauchen sie und bleiben deshalb offen
     interrupted: bool = False
     root_lost: bool = False      # Ordner (SSD) mitten im Lauf verschwunden -> angehalten
     retried: int = 0             # Dateien mit Fehler, die erneut versucht wurden
@@ -611,7 +748,10 @@ def retry_errors(con, include_permanent: bool = False, *, root_ids: list[int] | 
     scope, root_args = _root_scope(root_ids)
     sql += scope
     args += root_args
+    failed = con.execute("SELECT id, relpath FROM files WHERE" + sql.partition(" WHERE")[2], args).fetchall()
     n = con.execute(sql, args).rowcount
+    for f in failed:
+        _restore_search_rows(con, f["id"], f["relpath"])
     # Mails, die nach Zeitlimit oder Absturz nur mit dem Mailtext eingelesen wurden: Anhänge noch einmal versuchen
     n += con.execute(f"UPDATE files SET status='pending', attempts=0, error=NULL WHERE status='done' AND {_SAFE_MAILS}"
                      + scope,
@@ -768,20 +908,66 @@ def _refresh_unresolved_links(con, root_ids: list[int] | None = None) -> int:
     return changed
 
 
-def _reset_crashed(con, root_ids: list[int] | None = None) -> None:
-    """Dateien, bei denen ein früherer Lauf hart abgebrochen ist (Absturz, Strom weg)."""
+def _has_pages(con, file_id: int) -> bool:
+    return con.execute("SELECT 1 FROM pages WHERE file_id=? LIMIT 1", (file_id,)).fetchone() is not None
+
+
+def _mark_error(con, file_id: int, msg: str, s: os.stat_result | None = None, sha: str | None = None) -> None:
+    """Datei als fehlerhaft markieren. Ihre bisherigen Suchzeilen werden entfernt: die Suche zeigt die Datei nicht
+    mehr, ihre alten Zeilen würden aber lesbare Belege aus der Vorauswahl verdrängen. Die gespeicherten Seiten
+    bleiben für eine Wiederholung – außer sie waren gekürzt: der Hinweis darauf steht im selben Feld wie der Fehler,
+    ohne ihn gälten sie später als vollständig. s, sha: der Stand, an dem das Lesen gescheitert ist."""
+    if _has_pages(con, file_id):
+        _delete_fts_for_file(con, file_id)
+        dbm.bump_generation(con)
+    con.execute(f"UPDATE files SET status='error', sha256=CASE WHEN error LIKE '{NOTE_PREFIX}%' THEN NULL ELSE sha256 END,"
+                " error=?, failed_sha=? WHERE id=?", (msg, sha, file_id))
+    if s is not None:
+        con.execute("UPDATE files SET size=?, mtime=?, change_mark=?, file_key=? WHERE id=?",
+                    (s.st_size, s.st_mtime, _change_mark(s), _file_key(s), file_id))
+
+
+def _reset_crashed(con, root_ids: list[int] | None = None, skip_ids=frozenset(), skip_roots=frozenset()) -> None:
+    """Dateien, bei denen ein früherer Lauf hart abgebrochen ist (Absturz, Strom weg). Als Fehler gilt eine Datei erst,
+    wenn sie prüfbar ist: nicht bei getrenntem Ordner und nicht, solange der Abgleich sie zurückhält."""
+    scope, args = _root_scope(root_ids, "f.root_id")
+    gone: dict[str, bool] = {}
+    for f in con.execute("SELECT f.id, f.root_id, r.path AS root FROM files f JOIN roots r ON r.id=f.root_id"
+                         " WHERE f.status='processing' AND f.attempts >= ?" + scope, (MAX_ATTEMPTS, *args)).fetchall():
+        if f["root"] not in gone:
+            gone[f["root"]] = _root_gone(f["root"])
+        if f["id"] not in skip_ids and f["root_id"] not in skip_roots and not gone[f["root"]]:
+            _mark_error(con, f["id"], "Programm ist bei dieser Datei mehrfach abgebrochen")
     scope, args = _root_scope(root_ids)
-    con.execute("UPDATE files SET status='error', error='Programm ist bei dieser Datei mehrfach abgebrochen'"
-                " WHERE status='processing' AND attempts >= ?" + scope, (MAX_ATTEMPTS, *args))
-    con.execute("UPDATE files SET status='pending' WHERE status='processing'" + scope, args)
+    con.execute("UPDATE files SET status='pending' WHERE status='processing' AND attempts < ?" + scope,
+                (MAX_ATTEMPTS, *args))
+    con.commit()
+
+
+def _sync_search_rows(con) -> None:
+    """Suchzeilen und Dateistand abgleichen: Zeilen von Dateien, die die Suche nicht zeigt (Fehler, auch aus früheren
+    Versionen), verdrängen lesbare Belege; offene Dateien mit gespeicherten Seiten (wieder da, Fehler wird wiederholt)
+    gelten als durchsuchbar und brauchen ihre Zeilen, auch wenn der Lauf sie noch nicht erreicht hat."""
+    rows = "EXISTS (SELECT 1 FROM pages p JOIN fts ON fts.rowid=p.id WHERE p.file_id=f.id)"
+    stale = con.execute("SELECT f.id FROM files f WHERE f.status IN ('error', 'missing', 'skipped') AND"
+                        f" ({rows} OR EXISTS (SELECT 1 FROM fts_doc d WHERE d.rowid=f.id))").fetchall()
+    for f in stale:
+        _delete_fts_for_file(con, f["id"])
+    bare = con.execute("SELECT f.id, f.relpath FROM files f WHERE f.status IN ('pending', 'processing') AND"
+                       f" EXISTS (SELECT 1 FROM pages p WHERE p.file_id=f.id) AND NOT {rows}").fetchall()
+    for f in bare:
+        dbm.index_file_text(con, f["id"], f["relpath"])
+    if stale or bare:
+        dbm.bump_generation(con)
     con.commit()
 
 
 def _root_gone(root: str) -> bool:
-    """Ordner weg oder leer (SSD abgezogen, nur noch der leere Einhängepunkt)?"""
+    """Ordner weg oder leer (SSD abgezogen, nur noch der leere Einhängepunkt)? Versteckte und Systemdateien
+    (.DS_Store) zählen nicht als Inhalt, genau wie beim Durchgehen."""
     try:
         with os.scandir(root) as it:
-            return next(it, None) is None
+            return not any(not _ignored(e.name) for e in it)
     except OSError:
         return True
 
@@ -878,11 +1064,19 @@ def _extract_local(r, engine, known) -> Extracted:
 
 class _Progress:
     def __init__(self, con, ps: ProcessStats, total: int, log):
-        self.con, self.ps, self.total, self.log = con, ps, total, log
+        self.con, self.ps, self.total, self._log = con, ps, total, log
         self.i = 0
+        self.prepared: dict[int, tuple] = {}   # Datei in Arbeit -> (stat, sha256) beim Vorbereiten
         self.t_start = time.time()
         self.unbumped = 0            # Änderungen am Suchindex, die Suchserver noch nicht gemeldet bekamen
         self.t_bump = self.t_start
+
+    def log(self, msg: str) -> None:
+        """Eine geschlossene Ausgabe (Terminal weg, Pipe zu) ist kein Fehler der gerade gespeicherten Datei."""
+        try:
+            self._log(msg)
+        except OSError:
+            self._log = lambda _: None
 
     def _tick(self):
         self.i += 1
@@ -915,12 +1109,13 @@ class _Progress:
         confs = [p.ocr_conf for p in pages if p.ocr_conf is not None]
         chars = sum(len(p.text.strip()) for p in pages)
         con.execute(
-            "UPDATE files SET status='done', error=?, attempts=0, sha256=?, size=?, mtime=?, pages=?,"
-            " ocr_pages=?, text_chars=?, min_conf=?, indexed_at=? WHERE id=?",
-            (note, sha, s.st_size, s.st_mtime, len(pages), ocr_pages, chars, min(confs) if confs else None,
-             time.time(), r["id"]))
+            "UPDATE files SET status='done', error=?, attempts=0, sha256=?, failed_sha=NULL, size=?, mtime=?,"
+            " change_mark=?, file_key=?, pages=?, ocr_pages=?, text_chars=?, min_conf=?, indexed_at=? WHERE id=?",
+            (note, sha, s.st_size, s.st_mtime, _change_mark(s), _file_key(s), len(pages), ocr_pages, chars,
+             min(confs) if confs else None, time.time(), r["id"]))
         self._changed()
         con.commit()
+        self.prepared.pop(r["id"], None)
         ps.done += 1
         ps.reused += reused
         ps.pages += len(pages)
@@ -949,30 +1144,61 @@ class _Progress:
         self.log(f"[{self.i + 1}/{self.total}] {r['relpath']} – {info} ({time.time() - t0:.1f}s)")
         self._tick()
 
-    def fail(self, r, e: BaseException):
-        """Datei als fehlerhaft/verschwunden markieren. Ist der ganze Ordner weg: _RootLost."""
+    def _not_proven(self, r, e: BaseException, s, sha, final: bool) -> str | None:
+        """Grund, aus dem ein Lesefehler nichts über die Datei beweist. Dann bleibt sie offen und mit ihrem bisherigen
+        Text auffindbar; ob sie fehlt, entscheidet nur der Abgleich mit seiner Löschsicherung."""
+        full = os.path.join(r["root"], r["relpath"])
+        unreadable = "gerade nicht lesbar, der bisherige Text bleibt"
+        try:
+            cur = os.lstat(full)
+            if not stat.S_ISREG(cur.st_mode) or (s is not None and _file_signature(cur) != _file_signature(s)):
+                return "während des Lesens geändert, bleibt für den nächsten Lauf offen"
+            os.close(os.open(full, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW))
+        except (FileNotFoundError, NotADirectoryError):
+            return "verschwunden, wird beim nächsten Lauf geprüft"
+        except OSError:
+            return unreadable if _has_pages(self.con, r["id"]) else None
+        if isinstance(e, _ChangedDuringRead):
+            return "während des Lesens geändert, bleibt für den nächsten Lauf offen"
+        if _has_pages(self.con, r["id"]):
+            if s is None and isinstance(e, OSError):
+                return unreadable
+            if sha is not None and sha == r["sha256"] and not final:
+                return f"Neulesen gescheitert ({e}), der bisherige Text bleibt"   # Inhalt ist unverändert
+        return None
+
+    def fail(self, r, e: BaseException, final: bool = False):
+        """Datei als fehlerhaft markieren – nur wenn feststeht, dass es an ihr liegt. Ist der ganze Ordner weg:
+        _RootLost. final: Zeitlimit oder wiederholter Absturz, nicht noch einmal versuchen."""
         con = self.con
         con.rollback()
+        s, sha = self.prepared.pop(r["id"], (None, None))
         if _root_gone(r["root"]):
             # SSD abgezogen o. Ä.: kein Fehler der Datei – offen lassen und anhalten
             self.back_to_pending(r)
             raise _RootLost(r["root"])
-        if isinstance(e, _ChangedDuringRead):
+        if reason := self._not_proven(r, e, s, sha, final):
             self.back_to_pending(r)
-            self.log(f"[{self.i + 1}/{self.total}] {r['relpath']} – während des Lesens geändert, "
-                     "bleibt für den nächsten Lauf offen")
-        elif isinstance(e, FileNotFoundError):
-            _delete_fts_for_file(con, r["id"])
-            con.execute("UPDATE files SET status='missing' WHERE id=?", (r["id"],))
-            self._changed()
-            con.commit()
-            self.log(f"[{self.i + 1}/{self.total}] {r['relpath']} – verschwunden, übersprungen")
+            if reason.endswith("Text bleibt"):
+                con.execute("UPDATE files SET failed_sha=? WHERE id=?", (sha or "nicht lesbar", r["id"]))
+                con.commit()
+            self.log(f"[{self.i + 1}/{self.total}] {r['relpath']} – {reason}")
         else:
             msg = str(e) if isinstance(e, ExtractError) else f"{type(e).__name__}: {e}"
-            con.execute("UPDATE files SET status='error', error=? WHERE id=?", (msg[:500], r["id"]))
+            _mark_error(con, r["id"], msg[:500], s, sha)
             con.commit()
             self.ps.errors += 1
             self.log(f"[{self.i + 1}/{self.total}] {r['relpath']} – FEHLER: {msg}")
+        self._tick()
+
+    def ocr_off(self, reason) -> None:
+        self.ps.ocr_off = str(reason)
+        self.log(f"Die Texterkennung arbeitet nicht ({reason}). Dateien, die sie brauchen, bleiben offen; alles andere "
+                 "wird eingelesen.")
+
+    def wait_for_ocr(self, r) -> None:
+        self.back_to_pending(r)
+        self.ps.ocr_waiting += 1
         self._tick()
 
     def back_to_pending(self, r):
@@ -988,20 +1214,29 @@ class _Progress:
         self.log(msg)
 
 
-def _todo(con, ps: ProcessStats, limit: int | None, root_ids: list[int] | None = None):
+def _todo(con, ps: ProcessStats, limit: int | None, root_ids: list[int] | None = None,
+          skip_ids=frozenset(), skip_roots=frozenset()):
+    """Offene Dateien in der Reihenfolge der Verarbeitung. skip_ids: Dateien, deren Zustand der Abgleich nicht prüfen
+    konnte – sie zählen auch nicht zum Limit. skip_roots: Ordner, die beim Abgleich nicht erreichbar waren; sie werden
+    auch dann nicht verarbeitet, wenn sie inzwischen wieder da sind (vielleicht nur zum Teil)."""
     scope, args = _root_scope(root_ids, "f.root_id")
     rows = con.execute(
-        "SELECT f.id, f.relpath, f.kind, f.sha256, f.attempts, r.path AS root FROM files f"
+        "SELECT f.id, f.root_id, f.relpath, f.kind, f.sha256, f.attempts, r.path AS root FROM files f"
         " JOIN roots r ON r.id = f.root_id"
         # E-Mails zuletzt: ihre Anhänge liegen oft auch als Datei im Vorgangsordner – deren Seiten werden dann
         # übernommen statt erneut erkannt
-        " WHERE f.status = 'pending'" + scope + " ORDER BY r.id, coalesce(f.kind, '') = 'mail', f.relpath",
+        " WHERE f.status = 'pending'" + scope + " ORDER BY r.id, f.failed_sha IS NOT NULL,"
+        # (und ganz zuletzt, was sich beim letzten Mal nicht lesen ließ: sonst belegte es jeden Lauf mit --limit)
+        " coalesce(f.kind, '') = 'mail', f.relpath",
         args).fetchall()
     online: dict[str, bool] = {}
     todo = []
     for r in rows:
+        if r["id"] in skip_ids:
+            ps.protected += 1
+            continue
         if r["root"] not in online:
-            online[r["root"]] = os.path.isdir(r["root"])
+            online[r["root"]] = r["root_id"] not in skip_roots and os.path.isdir(r["root"])
         if online[r["root"]]:
             todo.append(r)
         else:
@@ -1011,25 +1246,27 @@ def _todo(con, ps: ProcessStats, limit: int | None, root_ids: list[int] | None =
 
 def process_pending(con, engine_name: str = "apple", limit: int | None = None,
                     log: Callable[[str], None] = print, engine=None, workers: int = 1,
-                    *, root_ids: list[int] | None = None) -> ProcessStats:
-    """Verarbeitet alle offenen Dateien. `workers` > 1: Texterkennung in mehreren Prozessen parallel."""
+                    *, root_ids: list[int] | None = None,
+                    skip_ids=frozenset(), skip_roots=frozenset()) -> ProcessStats:
+    """Verarbeitet alle offenen Dateien außer skip_ids und denen in skip_roots (siehe _todo). `workers` > 1:
+    Texterkennung in mehreren Prozessen parallel."""
     ps = ProcessStats()
     t_start = time.time()
-    _reset_crashed(con, root_ids)
+    _reset_crashed(con, root_ids, skip_ids, skip_roots)
     with _processing_lock(con, root_ids):
-        todo = _todo(con, ps, limit, root_ids)
+        todo = _todo(con, ps, limit, root_ids, skip_ids, skip_roots)
         prog = _Progress(con, ps, len(todo), log)
-        if todo:
-            if workers > 1 and engine is None:
-                _process_parallel(con, todo, engine_name, workers, prog)
-            else:
-                if engine is None:
-                    from .ocr import make_engine
-                    engine = make_engine(engine_name)
-                _process_sequential(con, todo, engine, prog)
-        if prog.unbumped:
-            prog.bump()
-            con.commit()
+        try:
+            if todo:
+                if workers > 1 and engine is None:
+                    _process_parallel(con, todo, engine_name, workers, prog)
+                else:
+                    _process_sequential(con, todo, engine if engine is not None
+                                        else _LazyEngine(engine_name, OCR_PROBE_ATTEMPTS), prog)
+        finally:
+            if prog.unbumped:
+                prog.bump()
+                con.commit()
     ps.seconds = time.time() - t_start
     return ps
 
@@ -1042,6 +1279,7 @@ def _process_sequential(con, todo, engine, prog: _Progress) -> None:
                 if _root_gone(r["root"]):
                     raise _RootLost(r["root"])
                 s, sha, res, reused, known, _ = _prepare(con, r)
+                prog.prepared[r["id"]] = s, sha
                 if res is None:
                     res = _extract_local(r, engine, known)
                 prog.finish(r, s, sha, res, reused, t0)
@@ -1051,10 +1289,99 @@ def _process_sequential(con, todo, engine, prog: _Progress) -> None:
                 return
             except _RootLost:
                 raise
+            except OcrNotReady as e:
+                if prog.ps.ocr_off is None:
+                    prog.ocr_off(e)
+                prog.wait_for_ocr(r)
             except Exception as e:  # jede Datei einzeln: ein Fehler stoppt nicht den ganzen Lauf
                 prog.fail(r, e)
     except _RootLost:
         prog.stop(ROOT_LOST_MSG, root_lost=True)
+
+
+# --- Probe der Texterkennung --------------------------------------------------------------
+
+OCR_PROBE_TEXT = "Rechnung 4711"
+
+
+class OcrNotReady(BaseException):
+    """Die Texterkennung fehlt oder arbeitet nicht. Keine Exception: das Lesen einer Datei (auch eines Mail-Anhangs)
+    darf das nicht als Fehler dieser Datei verbuchen."""
+
+
+def _probe_image():
+    from PIL import Image, ImageDraw, ImageFont
+    img = Image.new("RGB", (130, 44), "white")     # eingebaute Bildschirmschrift: braucht kein FreeType
+    ImageDraw.Draw(img).text((20, 16), OCR_PROBE_TEXT, fill="black", font=ImageFont.load_default_imagefont())
+    return img.resize((1040, 352), Image.LANCZOS)
+
+
+def _ready_engine(engine_name: str):
+    """Texterkennung starten und an einem Testbild ausprobieren. Es genügt, dass der Text ungefähr ankommt."""
+    from rapidfuzz import fuzz
+
+    from .ocr import make_engine
+    try:
+        engine = make_engine(engine_name)
+        text = engine.recognize_image(_probe_image()).text
+    except Exception as e:
+        raise OcrNotReady(str(e) or type(e).__name__) from e
+    if fuzz.ratio(text.strip().lower(), OCR_PROBE_TEXT.lower()) < 60:
+        raise OcrNotReady("sie liest ein Testbild nicht")
+    return engine
+
+
+class _LazyEngine:
+    """Texterkennung, die erst beim ersten Gebrauch startet und vorher ausprobiert wird – in jedem Arbeitsprozess. Wer
+    sie nicht braucht (digitale PDFs, Word, Mailtext), wird auch ohne sie eingelesen. Scheitert eine Erkennung oder
+    liefert sie nichts, wird neu geprobt: liegt es an der Vorlage oder an der Texterkennung?
+
+    attempts: so oft darf die Probe nacheinander scheitern; danach gilt sie für diesen Lauf als ausgefallen. Im
+    Arbeitsprozess 1, dort zählt der Hauptprozess. off: gar nicht erst versuchen."""
+    guard = nullcontext          # läuft um die Probe herum (Zeitlimit und Markierung im Arbeitsprozess)
+
+    def __init__(self, name: str, attempts: int = 1, off: str | None = None):
+        self._name, self._attempts, self._engine, self.off = name, attempts, None, off
+
+    def _ready(self):
+        if self.off:
+            raise OcrNotReady(self.off)
+        if self._engine is None:
+            with _LazyEngine.guard():
+                for left in reversed(range(self._attempts)):
+                    try:
+                        self._engine = _ready_engine(self._name)
+                        break
+                    except OcrNotReady as e:
+                        if not left:
+                            self.off = str(e) if self._attempts > 1 else None
+                            raise
+        return self._engine
+
+    def _read(self, method: str, source):
+        from .ocr import ImageFormatError
+        engine = self._ready()
+        try:
+            res = getattr(engine, method)(source)
+        except ImageFormatError:
+            raise
+        except Exception:
+            self._engine = None
+            self._ready()
+            raise
+        if not res.text.strip():
+            self._engine = None
+            self._ready()
+        return res
+
+    def recognize_image(self, img):
+        return self._read("recognize_image", img)
+
+    def recognize_file(self, path):
+        return self._read("recognize_file", path)
+
+    def recognize_bytes(self, raw):
+        return self._read("recognize_bytes", raw)
 
 
 # --- parallele Verarbeitung -------------------------------------------------------------
@@ -1076,8 +1403,7 @@ def _init_worker(engine_name: str, temp_dir: str | None = None) -> None:
         import tempfile
         tempfile.tempdir = temp_dir
         os.environ["TMPDIR"] = temp_dir
-    from .ocr import make_engine
-    _WORKER_ENGINE = make_engine(engine_name)
+    _WORKER_ENGINE = _LazyEngine(engine_name)
 
 
 def _extract_job(path: str, marker: str | None = None, stall_timeout: float | None = None,
@@ -1101,8 +1427,19 @@ def _extract_job(path: str, marker: str | None = None, stall_timeout: float | No
     try:
         def arm() -> None:
             faulthandler.dump_traceback_later(stall_timeout, exit=True, file=f)
+        @contextmanager
+        def probing():
+            # Stirbt oder hängt der Prozess hier, ist die Texterkennung schuld und nicht die Datei
+            Path(marker + PROBE_SUFFIX).touch()
+            faulthandler.dump_traceback_later(max(stall_timeout, OCR_PROBE_TIMEOUT), exit=True, file=f)
+            try:
+                yield
+            finally:
+                os.unlink(marker + PROBE_SUFFIX)
+                arm()
         arm()
         extract_mod.on_page_done = arm
+        _LazyEngine.guard = probing
         hang_on = os.environ.get("BELEGSUCHE_TEST_HANG_ON")   # nur für Tests: Hänger in C-Code simulieren
         if hang_on and path.endswith(hang_on) and not safe and _test_hang_now():
             import ctypes
@@ -1111,11 +1448,22 @@ def _extract_job(path: str, marker: str | None = None, stall_timeout: float | No
     finally:
         faulthandler.cancel_dump_traceback_later()
         extract_mod.on_page_done = None
+        _LazyEngine.guard = nullcontext
         f.close()
         try:
             os.unlink(marker)
         except OSError:
             pass
+
+
+def _extract_without_ocr(*args) -> Extracted:
+    """Wie _extract_job, aber ohne Texterkennung: wer sie braucht, meldet sich sofort mit OcrNotReady zurück."""
+    global _WORKER_ENGINE
+    engine, _WORKER_ENGINE = _WORKER_ENGINE, _LazyEngine("", off="ausgefallen")
+    try:
+        return _extract_job(*args)
+    finally:
+        _WORKER_ENGINE = engine
 
 
 def _test_hang_now() -> bool:
@@ -1155,7 +1503,14 @@ def _log_hang(con, r, marker: str) -> None:
             return
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         attempt = "Wiederholung allein" if _row_get(r, "hang_retry") else "erster Versuch"
-        with open(os.path.join(os.path.dirname(db_file), HANG_LOG), "a", encoding="utf-8") as out:
+        # Nie durch eine Verknüpfung (symbolisch oder hart) in eine andere Datei schreiben
+        fd = os.open(os.path.join(os.path.dirname(db_file), HANG_LOG),
+                     os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as out:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid():
+                return
+            os.fchmod(fd, 0o600)                 # enthält Dateinamen; frühere Versionen legten es lesbar für alle an
             out.write(f"--- {stamp}  {r['relpath']}  ({attempt}, Zeitlimit {_stall_timeout(r):g} s)\n{trace.rstrip()}\n\n")
     except Exception:
         pass   # nur zur Fehlersuche – darf das Einlesen nie stören
@@ -1206,7 +1561,7 @@ def _make_pool(engine_name: str, workers: int, temp_dir: str | None = None):
 
 
 def _kill_pool(pool) -> None:
-    for p in list(getattr(pool, "_processes", {}).values()):
+    for p in list((getattr(pool, "_processes", None) or {}).values()):   # None: schon beendet
         try:
             p.kill()   # SIGKILL: die Arbeitsprozesse ignorieren SIGTERM
         except Exception:
@@ -1242,6 +1597,7 @@ def _process_parallel_run(con, todo, engine_name: str, workers: int, prog: _Prog
     crashed: list = []
     pool = _make_pool(engine_name, workers, marker_dir)
     solo_running = False
+    ocr_failures = 0           # gescheiterte Proben der Texterkennung ohne eine gelungene Erkennung dazwischen
     broken_at_submit, broken_from_solo = None, False   # Datei, deren Einreihen der Absturz eines Prozesses verhinderte
 
     def marker(r) -> str:
@@ -1255,6 +1611,12 @@ def _process_parallel_run(con, todo, engine_name: str, workers: int, prog: _Prog
 
     def release_all() -> None:
         release(list(waiting))
+
+    def ocr_failed(reason) -> None:
+        nonlocal ocr_failures
+        ocr_failures += 1
+        if ocr_failures >= OCR_PROBE_ATTEMPTS:
+            prog.ocr_off(reason)
     try:
         while queue or solo or inflight or waiting:
             broken_at_submit = None
@@ -1266,6 +1628,7 @@ def _process_parallel_run(con, todo, engine_name: str, workers: int, prog: _Prog
                 current, t0 = r, time.time()
                 try:
                     s, sha, res, reused, known, pending = _prepare(con, r)
+                    prog.prepared[r["id"]] = s, sha
                     if res is not None:
                         prog.finish(r, s, sha, res, reused, t0)
                         current = None
@@ -1283,7 +1646,7 @@ def _process_parallel_run(con, todo, engine_name: str, workers: int, prog: _Prog
                     waiting.setdefault(min(busy), []).append(r)
                     continue
                 try:
-                    fut = pool.submit(_extract_job, os.path.join(r["root"], r["relpath"]), marker(r),
+                    fut = pool.submit(_extract_without_ocr if prog.ps.ocr_off else _extract_job, os.path.join(r["root"], r["relpath"]), marker(r),
                                       _stall_timeout(r), known, _safe_mode(r), r["root"])
                 except BrokenProcessPool:
                     # Ein Arbeitsprozess ist abgestürzt, während diese Datei vorbereitet wurde
@@ -1317,9 +1680,20 @@ def _process_parallel_run(con, todo, engine_name: str, workers: int, prog: _Prog
                     r, s, sha, t0, blockers = inflight.pop(fut)
                     inflight_sha.difference_update(blockers)
                     try:
-                        prog.finish(r, s, sha, fut.result(), False, t0)
+                        res = fut.result()
+                        prog.finish(r, s, sha, res, False, t0)
+                        if any(p.source != "text" for p in (res.pages if isinstance(res, Extracted) else res[0])):
+                            ocr_failures = 0
                     except BrokenProcessPool:
                         crashed.append(r)
+                    except OcrNotReady as e:
+                        if prog.ps.ocr_off is None:
+                            ocr_failed(e)
+                        if prog.ps.ocr_off:
+                            prog.wait_for_ocr(r)
+                        else:
+                            prog.back_to_pending(r)
+                            queue.appendleft(r)
                     except Exception as e:
                         prog.fail(r, e)
                     current = None
@@ -1338,6 +1712,22 @@ def _process_parallel_run(con, todo, engine_name: str, workers: int, prog: _Prog
                 _kill_pool(pool)
                 if any(_root_gone(r["root"]) for r in crashed):
                     raise _RootLost(crashed[0]["root"])   # SSD weg: die Dateien sind nicht schuld
+                # Starb der Prozess, während er die Texterkennung ausprobierte? Waren mehrere Dateien in Arbeit, ist offen,
+                # wer den Absturz ausgelöst hat: alle einzeln wiederholen, ohne Versuch zu zählen. Einzeln ist es klar.
+                probing = [p for p in (marker(r) + PROBE_SUFFIX for r in crashed)
+                           if prog.ps.ocr_off is None and os.path.exists(p)]
+                if probing:
+                    for p in probing:
+                        os.unlink(p)
+                    for r in crashed:
+                        prog.back_to_pending(r)
+                        solo.append(r)
+                    if len(crashed) == 1:
+                        ocr_failed("der Arbeitsprozess antwortet dabei nicht oder stürzt ab")
+                    crashed = []
+                pool = _make_pool(engine_name, workers, marker_dir)
+                if not crashed:
+                    continue
                 hung = {r["id"] for r in crashed if _timed_out(marker(r))}
                 if hung:
                     # Schuldige Datei(en) bekannt, die übrigen ohne Versuch zurück in die Reihe. Unter Last hängt
@@ -1359,25 +1749,23 @@ def _process_parallel_run(con, todo, engine_name: str, workers: int, prog: _Prog
                             prog.log(f"   {r['relpath']} – Zeitlimit beim Lesen der Anhänge, "
                                      "wird nur mit dem Mailtext eingelesen")
                         elif r["id"] in hung:
-                            prog.fail(r, ExtractError(_timeout_msg()))
+                            prog.fail(r, ExtractError(_timeout_msg()), final=True)
                     for r in reversed([r for r in crashed if r["id"] not in hung]):
                         prog.back_to_pending(r)
                         queue.appendleft(r)
                     crashed = []
-                    pool = _make_pool(engine_name, workers, marker_dir)
                     continue
                 for r in crashed:
                     att = con.execute("SELECT attempts FROM files WHERE id=?", (r["id"],)).fetchone()[0]
                     if att >= MAX_ATTEMPTS:
-                        prog.fail(r, ExtractError("Programm ist bei dieser Datei mehrfach abgebrochen"))
+                        prog.fail(r, ExtractError("Programm ist bei dieser Datei mehrfach abgebrochen"), final=True)
                     else:
                         con.execute("UPDATE files SET status='pending' WHERE id=?", (r["id"],))
                         con.commit()
                         solo.append(dict(r) | {"attempts": att})
                 crashed = []
                 prog.log(f"   Ein Verarbeitungsprozess ist abgestürzt – {len(solo)} Datei(en) werden einzeln wiederholt.")
-                pool = _make_pool(engine_name, workers, marker_dir)
-    except (KeyboardInterrupt, _RootLost) as e:
+    except BaseException as e:
         # nur Dateien, die noch 'processing' sind, gehen zurück (back_to_pending prüft das)
         for r in [current, broken_at_submit, *(v[0] for v in inflight.values()), *crashed]:
             if r is not None:
@@ -1385,6 +1773,8 @@ def _process_parallel_run(con, todo, engine_name: str, workers: int, prog: _Prog
         _kill_pool(pool)
         if isinstance(e, _RootLost):
             prog.stop(ROOT_LOST_MSG, root_lost=True)
+        elif not isinstance(e, KeyboardInterrupt):
+            raise
         else:
             prog.stop("Unterbrochen. Beim nächsten Start geht es mit den offenen Dateien weiter.")
         return
@@ -1397,12 +1787,16 @@ def _process_parallel_run(con, todo, engine_name: str, workers: int, prog: _Prog
 
 # --- umbenannte und verschobene Dateien ----------------------------------------------------
 
-def _replaced_by(old: str, new: str) -> bool:
-    """Liegt `new` vor, und unter `old` nichts mehr – oder nur noch dieselbe Datei (gleiche Kennung, z. B. nach
-    reiner Änderung von Groß/Klein auf APFS)? Ein nicht lesbarer alter Pfad gilt nicht als frei."""
+def _replaced_by(old: str, new: str, target) -> bool:
+    """Liegt `new` noch so vor, wie es eingelesen wurde (target: Eintrag), und unter `old` nichts mehr – oder nur noch
+    dieselbe Datei (gleiche Kennung, z. B. nach reiner Änderung von Groß/Klein auf APFS)? Ein nicht lesbarer alter
+    Pfad gilt nicht als frei."""
     try:
         n = os.lstat(new)
     except OSError:
+        return False
+    if not stat.S_ISREG(n.st_mode) or (n.st_size, n.st_mtime) != (target["size"], target["mtime"]) \
+            or target["change_mark"] not in (None, _change_mark(n)):
         return False
     try:
         o = os.lstat(old)
@@ -1413,39 +1807,57 @@ def _replaced_by(old: str, new: str) -> bool:
     return (o.st_dev, o.st_ino) == (n.st_dev, n.st_ino)
 
 
-def prune_renamed(con, root_id: int, root_path: str, log: Callable[[str], None] = print,
-                  *, held_back_paths: set[str] | None = None) -> int:
-    """Einträge 'fehlt' entfernen, deren Datei nur umbenannt oder innerhalb des Ordners verschoben wurde.
+def prune_renamed(con, root_id: int, root_path: str, log: Callable[[str], None] = print) -> int:
+    """Einträge entfernen, deren Datei nur umbenannt oder innerhalb des Ordners verschoben wurde.
 
     Erst nach dem Verarbeiten aufrufen, wenn die SHA-256 der neuen Dateien feststehen. Umbenannt heißt: derselbe
     Inhalt ist im selben Ordner unter einem anderen Pfad fertig eingelesen (Text übernommen), und unter dem alten
     Pfad liegt wirklich nichts mehr. Nicht angefasst werden: fertig eingelesene Dubletten, fehlende Dateien ohne
     Gegenstück und alles in einem Ordner, der nicht erreichbar oder leer ist (SSD abgezogen).
-    Bei Massenumbenennungen stehen die alten Pfade wegen der Löschsicherung noch auf 'done';
-    nur diese ausdrücklich zurückgehaltenen Pfade dürfen ebenfalls auf ein Gegenstück geprüft werden.
+    Hält die Löschsicherung Einträge zurück (Massenumbenennung, aber auch eine Teilkopie), genügt gleicher Inhalt
+    nicht, sonst hebelte jede vorhandene Dublette sie aus: Es muss nachweislich dieselbe Datei sein (gleiche Kennung
+    im Dateisystem, file_key). Das gilt auch, wenn die neuen Namen erst in späteren Läufen eingelesen werden.
     Rückgabe: Anzahl entfernter Einträge.
     """
     if _root_gone(root_path):
         return 0
-    statuses = "('missing', 'done')" if held_back_paths else "('missing')"
-    stale = con.execute(f"SELECT id, relpath, sha256, status FROM files WHERE root_id = ? AND status IN {statuses}"
-                        " AND sha256 IS NOT NULL ORDER BY relpath", (root_id,)).fetchall()
-    removed = 0
-    for m in stale:
-        if m["status"] != "missing" and m["relpath"] not in held_back_paths:
-            continue
+    target = "d.relpath, d.size, d.mtime, d.change_mark"
+    has_text = ("(EXISTS (SELECT 1 FROM pages p WHERE p.file_id = d.id)"
+                " OR NOT EXISTS (SELECT 1 FROM pages p WHERE p.file_id = ?))")
+    removed = found_again = 0
+
+    def drop(m, d) -> bool:
+        nonlocal removed
+        if not _replaced_by(os.path.join(root_path, m["relpath"]), os.path.join(root_path, d["relpath"]), d):
+            return False
+        dbm.delete_search_rows(con, m["id"])
+        con.execute("DELETE FROM files WHERE id = ?", (m["id"],))   # Seiten per ON DELETE CASCADE
+        removed += 1
+        log(f"   umbenannt/verschoben: {m['relpath']} → {d['relpath']}")
+        return True
+
+    for m in con.execute("SELECT id, relpath, sha256 FROM files WHERE root_id = ? AND status = 'missing'"
+                         " AND sha256 IS NOT NULL ORDER BY relpath", (root_id,)).fetchall():
         # Gegenstück muss Seiten haben, wenn der alte Eintrag welche hat: nie Text wegwerfen, der sonst fehlt
-        for d in con.execute(
-                "SELECT d.relpath FROM files d WHERE d.root_id = ? AND d.sha256 = ? AND d.status = 'done' AND d.id != ?"
-                " AND (EXISTS (SELECT 1 FROM pages p WHERE p.file_id = d.id)"
-                " OR NOT EXISTS (SELECT 1 FROM pages p WHERE p.file_id = ?)) ORDER BY d.relpath",
-                (root_id, m["sha256"], m["id"], m["id"])).fetchall():
-            if _replaced_by(os.path.join(root_path, m["relpath"]), os.path.join(root_path, d["relpath"])):
-                dbm.delete_search_rows(con, m["id"])
-                con.execute("DELETE FROM files WHERE id = ?", (m["id"],))   # Seiten per ON DELETE CASCADE
-                removed += 1
-                log(f"   umbenannt/verschoben: {m['relpath']} → {d['relpath']}")
+        for d in con.execute(f"SELECT {target} FROM files d WHERE d.root_id = ? AND d.sha256 = ? AND d.status = 'done'"
+                             f" AND d.id != ? AND {has_text} ORDER BY d.relpath",
+                             (root_id, m["sha256"], m["id"], m["id"])).fetchall():
+            if drop(m, d):
                 break
+    held = con.execute("SELECT id, relpath, sha256, file_key FROM files WHERE root_id = ? AND held_id IS NOT NULL"
+                       " AND status != 'missing' AND sha256 IS NOT NULL AND file_key IS NOT NULL ORDER BY relpath",
+                       (root_id,)).fetchall()
+    if held:
+        done = {(d["sha256"], d["file_key"]): d["id"] for d in con.execute(
+            "SELECT id, sha256, file_key FROM files WHERE root_id = ? AND status = 'done' AND held_id IS NULL", (root_id,))}
+        for m in held:
+            if (found := done.get((m["sha256"], m["file_key"]))) is not None:
+                d = con.execute(f"SELECT {target} FROM files d WHERE d.id = ? AND {has_text}", (found, m["id"])).fetchone()
+                if d is not None:
+                    found_again += drop(m, d)
+        if found_again:
+            key = f"held_renamed:{root_id}"
+            dbm.set_meta(con, key, str(int(dbm.get_meta(con, key) or 0) + found_again))
     if removed:
         dbm.bump_generation(con)
     con.commit()
@@ -1496,6 +1908,8 @@ def run_index(con, folders: list[str], engine_name: str = "apple", confirm_missi
                 log(f"   {s.reactivated} bisher nicht unterstützte Dateien (E-Mail, Word) werden jetzt eingelesen")
         for e in s.dir_errors[:10]:
             log(f"   nicht lesbar: {e}")
+        if s.unsettled:
+            log(f"   {s.unsettled} Datei(en) wurden gerade erst geschrieben und werden beim nächsten Lauf verglichen")
     scope = ids if folders else None
     _repair_legacy_mail_parts(con, scope)
     _repair_truncated_reuse(con, scope)
@@ -1523,9 +1937,18 @@ def run_index(con, folders: list[str], engine_name: str = "apple", confirm_missi
     retried = retry_errors(con, root_ids=scope) if retry else 0
     if retried:
         log(f"{retried} Datei(en) mit Fehler werden erneut versucht.")
-    ps = process_pending(con, engine_name, limit, log, engine, workers, root_ids=scope)
+    try:
+        ps = process_pending(con, engine_name, limit, log, engine, workers, root_ids=scope,
+                             skip_ids={i for s in scans for i in s._protected_ids},
+                             skip_roots={r["id"] for r, s in zip(roots, scans) if not s.online})
+    finally:
+        con.rollback()
+        _sync_search_rows(con)
     ps.retried = retried
+    if ps.protected:
+        log(f"{ps.protected} offene Datei(en) waren nicht prüfbar (Ordner unvollständig oder nicht lesbar) und "
+            "bleiben unverändert.")
     for r, s in zip(roots, scans):
         if s.online:
-            s.renamed = prune_renamed(con, r["id"], r["path"], log, held_back_paths=s._held_back_paths)
+            s.renamed = prune_renamed(con, r["id"], r["path"], log)
     return scans, ps

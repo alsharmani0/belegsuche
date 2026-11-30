@@ -55,6 +55,10 @@ CREATE TABLE IF NOT EXISTS files (
     kind       TEXT,              -- pdf | image | mail | word | unsupported
     size       INTEGER,
     mtime      REAL,
+    change_mark INTEGER,          -- Änderungskennung beim letzten Abgleich; NULL: Inhalt noch nicht verglichen
+    file_key   TEXT,              -- Kennung der Datei im Dateisystem (bleibt beim Umbenennen gleich)
+    held_id    INTEGER,           -- von der Löschsicherung zurückgehalten: höchste files.id zu diesem Zeitpunkt
+    failed_sha TEXT,              -- Inhalt, an dem das Lesen zuletzt gescheitert ist
     sha256     TEXT,
     status     TEXT NOT NULL,     -- pending | processing | done | error | skipped | missing
     error      TEXT,
@@ -170,7 +174,7 @@ def connect(path: Path, readonly: bool = False) -> sqlite3.Connection:
         if not readonly:
             con.execute("PRAGMA journal_mode=WAL")
             con.executescript(SCHEMA)
-            _upgrade_part_columns(con)
+            _upgrade_columns(con)
             con.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
             con.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('generation', '0')")
             _init_persistent_ids(con)
@@ -211,8 +215,12 @@ def _init_persistent_ids(con: sqlite3.Connection) -> None:
             CAST(excluded.value AS INTEGER)) AS TEXT)""", (key,))
 
 
-def _upgrade_part_columns(con: sqlite3.Connection) -> None:
+def _upgrade_columns(con: sqlite3.Connection) -> None:
     con.execute("BEGIN IMMEDIATE")
+    columns = {r[1] for r in con.execute("PRAGMA table_info(files)")}
+    for name, kind in (("change_mark", "INTEGER"), ("file_key", "TEXT"), ("held_id", "INTEGER"), ("failed_sha", "TEXT")):
+        if name not in columns:
+            con.execute(f"ALTER TABLE files ADD COLUMN {name} {kind}")
     columns = {r[1] for r in con.execute("PRAGMA table_info(parts)")}
     for name in ("retryable", "content_revision"):
         if name not in columns:

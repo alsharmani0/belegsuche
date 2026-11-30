@@ -173,6 +173,10 @@ def cmd_index(args) -> int:
         print(f"{partial_mails} Mail(s) mit vorübergehend nicht lesbaren Anhängen – "
               "erneut versuchen: belegsuche index --fehler-wiederholen")
     print("Überblick: belegsuche bericht   ·   Suchen: belegsuche start")
+    if ps.ocr_off:
+        print(f"Die Texterkennung arbeitet nicht ({_safe(ps.ocr_off)}). {ps.ocr_waiting} Datei(en), die sie brauchen, "
+              "bleiben offen. Nach der Behebung erneut starten: belegsuche index", file=sys.stderr)
+        return 1
     return 0
 
 

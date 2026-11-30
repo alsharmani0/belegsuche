@@ -3,6 +3,46 @@
 Bedienung und Messbefehle stehen in der [README](../README.md). Die früheren Messwerte sind unten
 getrennt aufgeführt: Die beiden alten Fragenlisten sind kein Blindtest für den aktuellen Code.
 
+## Einlesen absichern: Löschsicherung, Fehlerdateien, neu kopierte Dateien (30.11.2026)
+
+Das Indexformat bleibt 13. Beim ersten `belegsuche index` kommen vier Spalten in `files` dazu (`change_mark`,
+`file_key`, `held_id`, `failed_sha`); ältere Programmversionen lesen und schreiben den Index weiter.
+
+- **Löschsicherung:** Ob eine Datei fehlt, entscheidet nur noch der Abgleich. Was er zurückhält oder nicht prüfen kann
+  (nicht lesbarer Unterordner, auch unter anderer Schreibweise, beim Abgleich getrennter Ordner), bleibt unverändert:
+  Es wird nicht verarbeitet, zählt nicht zum `--limit` und wird auch nach Abstürzen nicht zum Fehler. Das Zurückhalten
+  gilt über Läufe hinweg, auch nach einem abgebrochenen Abgleich: Maßstab bleibt der Bestand von damals, ohne später
+  Dazugekommenes. Es endet, wenn davon wieder die Mehrheit da ist (Umbenanntes zählt mit) oder mit
+  `--fehlende-bestaetigen`.
+- **Umbenennungen trotz Löschsicherung:** Es muss nachweislich dieselbe Datei sein (Laufwerk, Inode und Inhalt); eine
+  Dublette genügt nicht. Das gilt auch, wenn die neuen Namen in Schritten (`--limit`) oder nach einem Abbruch eingelesen
+  werden. Vor dem Entfernen muss das Ziel noch so daliegen, wie es eingelesen wurde. Nach Kopieren und Löschen (andere
+  Inode) und bei einer Massenumbenennung noch vor dem ersten Lauf dieser Version bleibt der alte Eintrag bis zur
+  Bestätigung stehen. Bei regulär fehlenden Dateien genügt wie bisher der gleiche Inhalt.
+- **Lesefehler beweisen nur dann etwas, wenn die Datei da, lesbar und unverändert ist.** Sonst bleibt sie offen und mit
+  ihrem bisherigen Text auffindbar. Scheitert das Neulesen einer unveränderten Datei, gilt ihr Text weiter.
+- **Fehlerdateien:** Wird eine Datei zum Fehler, verschwinden ihre alten Zeilen aus dem Suchindex (bisher belegten sie
+  Plätze der Vorauswahl und verdrängten lesbare Belege), die Seiten bleiben. Jeder Lauf gleicht Suchzeilen und Dateistand
+  am Ende ab, auch Reste früherer Versionen: offene Dateien mit gespeicherten Seiten sind immer durchsuchbar.
+- **Neu kopierte Dateien:** Bei gleicher Größe und Änderungszeit, aber neuer Änderungskennung (ctime und Anlagezeit) wird
+  der Inhalt verglichen und nur bei anderem Inhalt neu gelesen oder erneut versucht. Gerade erst geschriebene Dateien (30
+  Sekunden) kommen beim nächsten Lauf dran, nur in der Cloud liegende gar nicht. Beim ersten Lauf nach dem Update und nach
+  einem Umzug wird einmal alles verglichen. Auf dem echten Bestand: 92.483 Dateien in 57 Sekunden, keine Abweichung;
+  danach 3 Sekunden je Lauf.
+- **Texterkennung:** Sie startet erst, wenn eine Datei sie braucht, und liest in jedem Arbeitsprozess zuerst ein Testbild.
+  Scheitert später eine Erkennung oder liefert sie nichts, wird neu geprobt: liegt es an der Vorlage oder an ihr? Fällt
+  sie aus (drei Proben ohne eine gelungene Erkennung dazwischen), bleiben die Dateien, die sie brauchen, ohne Fehler
+  offen; alles andere wird eingelesen. `belegsuche index` nennt den Grund und endet mit Rückgabewert 1.
+- **Abstürze:** Eine ausgetauschte Datei erbt die Absturzversuche ihrer Vorgängerin nicht. Was sich zuletzt nicht lesen
+  ließ, kommt zuletzt an die Reihe, damit es nicht jeden Lauf mit `--limit` belegt.
+- **Hängerprotokoll:** `zeitlimit.log` wird nie durch eine Verknüpfung geschrieben und ist nur für den Besitzer lesbar.
+- **Ausgabe:** Ein geschlossenes Terminal macht gespeicherte Dateien nicht mehr zu Fehlern.
+
+Nachweise: `tests/test_absichern_paket2.py`. Dazu ein Zufallstest mit 60 Startwerten (4.599 Schritte aus Löschen,
+Umbenennen, Kopieren, Sperren, Abziehen, Abbrechen, SIGKILL; 132.719 geprüfte Dateiübergänge): kein verlorener Treffer.
+Dieselben Schritte ergaben auf dem Stand davor 124 verlorene Treffer, 22 gelöschte Einträge und 244 als durchsuchbar
+geführte Dateistände ohne Suchzeilen.
+
 ## Suche: Hausnummer, IBAN, Betrag, Rangfolge, Tempo (30.11.2026)
 
 Ohne Änderung am Indexformat; gilt sofort für einen vorhandenen Index.
@@ -385,9 +425,9 @@ pauschal neu extrahiert. Zum Vergleich aller Texte dient ein separater frischer 
    Aufzählung. Festlegen, was Schrägstriche im tatsächlichen Bestand bedeuten. Eigene Synonymgruppen mit
    Mehrwort-Ausdrücken greifen vom Einzelwort zur Phrase; die umgekehrte Suche ist nicht symmetrisch.
    Eine Entscheidung über Phrasenerkennung und Gewichtung fehlt.
-7. **Vollständigkeit oder Laufzeit:** Unveränderte Größe und identische gespeicherte Änderungszeit lösen
-   keinen neuen Hashvergleich aus. Ein optionaler vollständiger Integritätslauf würde auch solche Ersetzungen
-   erkennen, kostet aber einen Lesedurchgang über den Bestand. Auch das gezielte erneute Erkennen bereits
+7. **Vollständigkeit oder Laufzeit:** Unveränderte Größe, Änderungszeit und Änderungskennung lösen keinen neuen
+   Hashvergleich aus. Auf Dateisystemen ohne verlässliche ctime und Anlagezeit bleiben Ersetzungen mit gleicher Größe
+   und Zeit unerkannt; ein optionaler vollständiger Integritätslauf fehlt. Auch das gezielte erneute Erkennen bereits
    eingelesener Scans wäre eine eigene Option; heute geht das mit einem separaten neuen Index.
 8. **Gemeinsam genutzte Macs:** Festlegen, ob der lokale Server zusätzlich eine Sitzungsauthentisierung
    braucht. Für einen einzelnen Benutzer ist das eine andere Abwägung als für mehrere Benutzerkonten.

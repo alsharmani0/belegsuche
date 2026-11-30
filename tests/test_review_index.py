@@ -288,9 +288,8 @@ class _ImmediatePool:
         pass
 
 
-@pytest.mark.parametrize("change,expected_status", [("edit", "pending"), ("remove", "missing")])
-def test_parallel_changed_cached_duplicate_does_not_abort_other_files(synthetic, monkeypatch,
-                                                                      change, expected_status):
+@pytest.mark.parametrize("change", ["edit", "remove"])
+def test_parallel_changed_cached_duplicate_does_not_abort_other_files(synthetic, monkeypatch, change):
     root, _, con, _ = synthetic
     text = "Dachdecker Kowalski Rechnung"
     (root / "a.pdf").write_text(text)
@@ -315,9 +314,12 @@ def test_parallel_changed_cached_duplicate_does_not_abort_other_files(synthetic,
     _, ps = indexer.run_index(con, [], workers=2, log=quiet)
     assert not ps.interrupted and ps.done == 1 and ps.errors == 0
     assert dict(con.execute("SELECT relpath,status FROM files")) == {
-        "a.pdf": "done", "b.pdf": expected_status, "c.pdf": "done"}
-    if change == "edit":
-        assert con.execute("SELECT attempts FROM files WHERE relpath='b.pdf'").fetchone()[0] == 0
+        "a.pdf": "done", "b.pdf": "pending", "c.pdf": "done"}
+    assert con.execute("SELECT attempts FROM files WHERE relpath='b.pdf'").fetchone()[0] == 0
+    monkeypatch.setattr(indexer, "_prepare", real_prepare)
+    scans, _ = indexer.run_index(con, [], engine=object(), log=quiet)
+    if change == "remove":             # ob sie gelöscht ist, entscheidet der nächste Abgleich; a.pdf ist die Dublette
+        assert scans[0].missing == 1 and scans[0].renamed == 0
 
 
 def test_parallel_interrupt_during_result_finish_resets_popped_file(synthetic, monkeypatch):

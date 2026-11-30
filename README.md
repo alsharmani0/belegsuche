@@ -104,7 +104,9 @@ Während des Einlesens lassen sich diese Ordner nicht über einen zweiten Aufruf
 
 Umbenannte oder innerhalb eines Ordners verschobene Dateien erkennt `belegsuche index` am Inhalt: Der Text wird
 übernommen (keine neue Texterkennung), der alte Eintrag entfernt, die Zusammenfassung meldet „umbenannt/verschoben: N“.
-Gelöschte Dateien ohne Gegenstück zählt der Bericht weiter unter „fehlen im Ordner“. Wirken Datei- oder Ordnernamen
+Gelöschte Dateien ohne Gegenstück zählt der Bericht weiter unter „fehlen im Ordner“. Dateien in Ordnern, die sich gerade
+nicht lesen lassen, bleiben unverändert auffindbar. Neu kopierte Dateien werden auch dann erkannt, wenn Größe und
+Änderungszeit gleich geblieben sind. Wirken Datei- oder Ordnernamen
 beim Kopieren beschädigt (z. B. `šbergabe` statt `Übergabe`, typisch für die Windows App), zeigt der Bericht
 „Dateinamen mit beschädigten Umlauten: N“ mit Vorschlägen; umbenannt wird nichts automatisch.
 
