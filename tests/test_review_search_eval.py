@@ -78,6 +78,22 @@ def test_search_counts_candidate_pages_before_limiting_hits(tmp_path):
     assert response.candidates == 3
 
 
+def test_heizungswartung_pages_return_each_group_once(tmp_path):
+    documents = {f"Wartung-{i:02d}.pdf": [f"Heizungswartung Objekt {i}"] for i in range(39)}
+    searcher = _index(tmp_path, documents)
+    first = searcher.search("Heizungswartung")
+    second = searcher.search("Heizungswartung", offset=len(first.hits))
+    complete = searcher.search("Heizungswartung", limit=100)
+
+    combined = [h.filename for h in first.hits + second.hits]
+    assert (len(first.hits), len(second.hits)) == (30, 9)
+    assert first.total == second.total == len(documents)
+    assert first.ranking == second.ranking
+    assert combined == [h.filename for h in complete.hits]
+    assert set(combined) == set(documents)
+    assert searcher.search("Heizungswartung", offset=39).hits == []
+
+
 @pytest.mark.parametrize("batch", [False, True])
 def test_index_update_during_snippet_read_uses_consistent_pages(tmp_path, monkeypatch, batch):
     searcher = _index(tmp_path, {"ziel.pdf": ["Solarwartung Dachstuhl"]})

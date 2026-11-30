@@ -84,6 +84,68 @@ QUARANTINE_ATTR = b"com.apple.quarantine"
 MAX_COPY_BYTES = 200 * 1024 * 1024    # Word-Dateien größer als das werden nicht kopiert (word.MAX_WORD_BYTES)
 
 
+def _processing_roots(db_path: Path) -> tuple[bool, set[int]]:
+    """Nur ein kernelgesperrter eigener Aktivitätsmarker gilt als laufende Verarbeitungsphase.
+
+    Die CLI-Startsperre wird weder geöffnet noch kurz gehalten. Der API-Pfad erstellt oder verändert
+    keine Datei; unklare, gerade geschriebene und nach einem Absturz verbliebene Marker bleiben neutral.
+    """
+    try:
+        db_stat = os.stat(db_path)
+        directory = Path(tempfile.gettempdir()) / "belegsuche-sperren"
+        markers = directory.glob(f"{db_stat.st_dev}-{db_stat.st_ino}-*.active")
+        all_roots, roots = False, set()
+        for path in markers:
+            all_active, active = _read_processing_marker(path)
+            all_roots = all_roots or all_active
+            roots.update(active)
+        return all_roots, roots
+    except OSError:
+        return False, set()
+
+
+def _read_processing_marker(path: Path) -> tuple[bool, set[int]]:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError:
+        return False, set()
+    try:
+        marker_stat = os.fstat(fd)
+        if not stat.S_ISREG(marker_stat.st_mode) or marker_stat.st_size > 4096 \
+                or marker_stat.st_nlink != 1 or marker_stat.st_uid != os.getuid() \
+                or stat.S_IMODE(marker_stat.st_mode) != 0o600:
+            return False, set()
+
+        def held() -> bool:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError as error:
+                return error.errno in (errno.EWOULDBLOCK, errno.EAGAIN)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+
+        if not held():
+            return False, set()
+        record = json.loads(os.read(fd, 4097))
+        if not isinstance(record, dict) or record.get("format") != "belegsuche-index-activity-v1" \
+                or "root_ids" not in record or not held():
+            return False, set()
+        pid = record.get("pid")
+        if type(pid) is not int or pid < 1:
+            return False, set()
+        os.kill(pid, 0)
+        roots = record.get("root_ids")
+        if roots is None:
+            return True, set()
+        if not isinstance(roots, list) or any(type(root) is not int or root < 1 for root in roots):
+            return False, set()
+        return False, set(roots)
+    except (OSError, ValueError, TypeError):
+        return False, set()
+    finally:
+        os.close(fd)
+
+
 def _file_row(db_path: Path, file_id: int):
     con = dbm.connect(db_path, readonly=True)
     try:
@@ -619,11 +681,39 @@ def make_handler(searcher: Searcher, port: int, attachments: AttachmentTemp | No
                     limit = max(1, min(100, int((qs.get("limit") or ["30"])[0])))
                 except ValueError:
                     limit = 30
-                resp = searcher.search(q, limit=limit)
+                try:
+                    offset = max(0, int((qs.get("offset") or ["0"])[0]))
+                except ValueError:
+                    offset = 0
+                resp = searcher.search(q, limit=limit, offset=offset)
+                processing = [h for h in resp.hits if h.indexing_status == "processing"]
+                if processing:
+                    all_roots, active_roots = _processing_roots(searcher.db_path)
+                    active_files = set()
+                    if all_roots or active_roots:
+                        con = dbm.connect(searcher.db_path, readonly=True)
+                        try:
+                            ids = [h.file_id for h in processing]
+                            placeholders = ",".join("?" * len(ids))
+                            # Der Such-Snapshot kann noch von vor _reset_crashed stammen. Deshalb den
+                            # aktuellen Versuch nur für diese Treffer noch einmal frisch nachweisen.
+                            active_files = {r[0] for r in con.execute(
+                                "SELECT id, root_id FROM files WHERE status='processing'"
+                                f" AND id IN ({placeholders})", ids) if all_roots or r[1] in active_roots}
+                        finally:
+                            con.close()
+                    for hit in processing:
+                        if hit.file_id not in active_files:
+                            hit.indexing_status = "interrupted"
                 self._json({
                     "query": resp.query, "ms": round(resp.ms), "unknown": resp.unknown,
+                    "total": resp.total, "ranking": resp.ranking,
+                    "limited": resp.limited, "terms": resp.terms,
+                    "query_without_unknown": resp.query_without_unknown,
                     "hits": [{
                         "id": h.file_id, "filename": h.filename, "folder": h.folder, "root": h.root,
+                        "folder_hint": h.folder_hint, "indexing_status": h.indexing_status,
+                        "root_online": h.root_online,
                         "page": h.page_no, "pages": h.pages, "score": h.score, "snippet": h.snippet_html,
                         "matched": h.matched, "missing": h.missing, "ocr": h.ocr, "available": h.available,
                         "duplicates": h.duplicates, "pdf": h.filename.lower().endswith(".pdf"),

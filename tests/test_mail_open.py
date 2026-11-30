@@ -507,8 +507,12 @@ def test_search_json_has_mail_fields(mailsrv):
 
 UI_PRELUDE = r"""
 function mkEl() {
-  return {value: '', innerHTML: '', textContent: '', className: '', children: [], addEventListener() {},
+  return {value: '', innerHTML: '', textContent: '', className: '', children: [], attrs: {}, addEventListener() {},
+          setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k] ?? null; },
+          removeAttribute(k) { delete this.attrs[k]; },
           appendChild(c) { if (!this.children.includes(c)) this.children.push(c); },
+          get nextSibling() { const siblings = this.parentElement?.children || []; return siblings[siblings.indexOf(this) + 1] || null; },
+          get nextElementSibling() { return this.nextSibling; },
           querySelector(sel) { return this.children.find(c => '.' + c.className === sel) || null; }};
 }
 const els = {};
@@ -541,7 +545,7 @@ def test_ui_renders_mail_hit_with_escaped_subject_and_attachment(mailsrv):
     res = run_ui(json.dumps(hits), r"""
 (async () => {
   const rows = HITS.map(hitRow);
-  const actions = mkEl(), btn = {parentElement: actions};
+  const btn = {nextElementSibling: mkEl()};
   await openFile(HITS[0].id, false, btn, HITS[0].part_no);
   await openFile(HITS[0].id, false, btn);
   console.log(JSON.stringify({rows, sent}));
@@ -554,10 +558,12 @@ def test_ui_renders_mail_hit_with_escaped_subject_and_attachment(mailsrv):
         assert "Erika Beispiel &lt;erika@firma.example&gt; · 12.03.2021 14:05" in row
         assert ">MAIL<" in row and "Mail öffnen" in row and "Anhang öffnen" in row and "Im Finder zeigen" in row
     assert "Anhang 1 · Rechnung.pdf · Seite 2 von 3" in mail_row
-    assert f'href="/datei/{mailsrv["mail"]}/teil/1#page=2"' in mail_row and "Seite 2 im Browser" in mail_row
+    assert '<h3 class="name">Rechnung.pdf · Seite 2 von 3</h3>' in mail_row
+    assert f'href="/datei/{mailsrv["mail"]}/teil/1#page=2"' in mail_row and "Seite 2 anzeigen" in mail_row
+    assert mail_row.index("Seite 2 anzeigen") < mail_row.index("Anhang öffnen") < mail_row.index("Mail öffnen")
     assert f"openFile({mailsrv['mail']}, false, this, 1)" in mail_row
     assert "<svg onload" not in xss_row and "Anhang 9 · &lt;svg onload=alert(2)&gt;.pdf" in xss_row
-    assert "/teil/" not in xss_row                    # einseitiger Anhang: kein Link „Seite Y im Browser“
+    assert f'href="/datei/{mailsrv["mail"]}/teil/9#page=1"' in xss_row and "Seite 1 anzeigen" in xss_row
     assert ">PDF<" in plain_row and "Mail öffnen" not in plain_row and "Anhang öffnen" not in plain_row
     assert "</svg>Öffnen</button>" in plain_row
     assert [json.loads(b) for url, b in res["sent"] if url == "/api/open"] == [
@@ -589,3 +595,189 @@ def test_ui_keeps_existing_actions_for_documents():
     ui = srv.UI_FILE.read_text(encoding="utf-8")
     assert re.search(r"\.chip\.part \{[^}]*white-space:normal", ui)       # lange Anhangnamen brechen um (mobil)
     assert "i-mail" in ui and "i-clip" in ui
+
+
+def ui_hit(**changes):
+    """Kleine erfundene Treffer für die Karten, ohne einen Index zu öffnen."""
+    hit = {"id": 5, "filename": "Dokument.pdf", "folder": "090001/Rechnungen", "root": "/Archiv",
+           "page": 1, "pages": 1, "snippet": "<mark>Rechnung</mark> Beispiel", "matched": [], "missing": [],
+           "ocr": False, "available": True, "duplicates": [], "pdf": True, "kind": "pdf"}
+    return hit | changes
+
+
+def test_ui_titles_disambiguate_same_names_and_escape_folder_hints():
+    hits = [ui_hit(folder_hint="090001 / Rechnungen"),
+            ui_hit(id=6, folder_hint='090002 / <img src=x onerror="alert(1)">')]
+    rows = run_ui(json.dumps(hits), "console.log(JSON.stringify(HITS.map(hitRow)));")
+    assert 'Dokument.pdf<span class="title-context"> · 090001 / Rechnungen</span>' in rows[0]
+    assert 'Dokument.pdf<span class="title-context"> · 090002 / &lt;img src=x onerror=&quot;alert(1)&quot;&gt;</span>' in rows[1]
+    assert "<img" not in rows[1]
+
+
+@pytest.mark.parametrize("part_kind, name, can_open", [("word", "Brief.docx", True),
+                                                       ("image", "Scan.png", True),
+                                                       ("text", "Hinweis.txt", True),
+                                                       ("skipped", "Liste.xlsx", False)])
+def test_ui_attachment_names_are_primary_with_matching_actions(part_kind, name, can_open):
+    hit = ui_hit(filename="Mail.eml", kind="mail", pdf=False, part_no=2, part_name=name,
+                 part_kind=part_kind, part_page=1, part_pages=1, mail_subject="Rechnung Juli")
+    row = run_ui(json.dumps([hit]), "console.log(JSON.stringify(HITS.map(hitRow)));")[0]
+    assert f'<h3 class="name">{name}</h3>' in row
+    assert "Rechnung Juli" in row and "Mail.eml" in row
+    actions = row.split('<div class="actions">', 1)[1]
+    if can_open:
+        assert actions.startswith('<button class="action action-primary"')
+        assert actions.index("Anhang öffnen") < actions.index("Mail öffnen")
+        assert "openFile(5, false, this, 2)" in actions
+    else:
+        assert "Anhang öffnen" not in actions
+        assert "Diesen Anhang über die zugehörige Mail öffnen." in row
+
+
+def test_ui_location_and_domus_overflow_disclosures_contain_every_entry():
+    hit = ui_hit(kind="mail", pdf=False, part_no=0, part_kind="body", duplicates=[
+        "/Archiv/090002/Dokument.pdf", "/Archiv/<Kopie>/Dokument.pdf"], links=[
+            {"part_no": n, "name": f"Vertrag {n}.pdf", "file_id": 10 + n} for n in range(1, 8)])
+    row = run_ui(json.dumps([hit]), "console.log(JSON.stringify(HITS.map(hitRow)));")[0]
+    locations = re.search(r'<details class="locations">(.*?)</details>', row, re.S).group(1)
+    assert "<summary>2 weitere Ablageorte anzeigen</summary>" in locations
+    assert "/Archiv/090001/Rechnungen/Dokument.pdf" in row
+    assert "/Archiv/090002/Dokument.pdf" in locations and "/Archiv/&lt;Kopie&gt;/Dokument.pdf" in locations
+    overflow = re.search(r'<details class="link-overflow">(.*?)</details>', row, re.S).group(1)
+    assert "2 weitere DOMUS-Verweise anzeigen" in overflow
+    assert "Vertrag 6.pdf" in overflow and "Vertrag 7.pdf" in overflow
+    assert "openFile(5, false, this, 7)" in overflow
+    assert row.index('class="actions"') < row.index('class="hit-extras"')
+    assert "× vorhanden" not in row
+
+
+def test_ui_main_path_stays_visible_with_optional_copy_disclosure():
+    hits = [ui_hit(), ui_hit(duplicates=["/Archiv/Kopie/Dokument.pdf"])]
+    plain, duplicate = run_ui(json.dumps(hits), "console.log(JSON.stringify(HITS.map(hitRow)));")
+    for row in (plain, duplicate):
+        path = re.search(r'<div class="path"[^>]*>.*?</div>', row, re.S).group(0)
+        assert "Archiv / 090001 / Rechnungen" in path
+        assert row.index('</h3>') < row.index(path) < row.index('class="snip"')
+    assert '<details class="locations">' not in plain
+    assert '<summary>1 weiteren Ablageort anzeigen</summary>' in duplicate
+
+
+@pytest.mark.parametrize("root_online, explanation", [
+    (False, "Zum Öffnen den Ordner „Archiv“ wieder verbinden."),
+    (True, "Datei im verbundenen Ordner nicht gefunden. Ablageort prüfen und Ordner neu einlesen."),
+    (None, "Datei nicht erreichbar. Archivordner verbinden oder den Ablageort prüfen.")])
+def test_ui_unavailable_hits_explain_reason_and_offer_retry(root_online, explanation):
+    hit = ui_hit(filename="Mail.eml", kind="mail", pdf=False, part_no=1, part_kind="pdf",
+                 part_name="Gartenpflege.pdf", part_page=2, part_pages=2, available=False,
+                 root_online=root_online)
+    row = run_ui(json.dumps([hit]), "console.log(JSON.stringify(HITS.map(hitRow)));")[0]
+    assert 'data-file-id="5"' in row and explanation in row
+    assert 'class="availability-message" id="availability-5" role="status"' in row
+    assert 'onclick="retryAvailability(5, this)">Erneut prüfen</button>' in row
+    assert 'aria-disabled="true"' in row and 'href="/datei/' not in row
+    assert row.count('disabled title="Datei nicht erreichbar"') == 3
+    assert len(re.findall(r'aria-describedby="availability-5(?: |")', row)) == 4
+
+
+@pytest.mark.parametrize("status, outdated, expected", [
+    ("pending", True, "Datei geändert · Treffer aus dem bisherigen Index"),
+    ("processing", True, "Wird neu eingelesen"),
+    ("done", True, ""),
+    (None, True, "Treffer aus dem bisherigen Index"),
+    (None, False, "")])
+def test_ui_indexing_label_uses_observed_state(status, outdated, expected):
+    hit = ui_hit(indexing_status=status, outdated=outdated)
+    row = run_ui(json.dumps([hit]), "console.log(JSON.stringify(HITS.map(hitRow)));")[0]
+    label = re.search(r'<span class="chip indexing">(.*?)</span>', row)
+    assert (label.group(1) if label else "") == expected
+    assert re.search(r'\.chip\.indexing \{[^}]*white-space:normal', srv.UI_FILE.read_text())
+
+
+def test_ui_native_open_waits_per_action_suppresses_double_click_and_announces_error():
+    result = run_ui("[]", r"""
+(async () => {
+  const actions = mkEl();
+  const btn = Object.assign(mkEl(), {parentElement: actions, innerHTML: '<b>Öffnen</b>', disabled: false});
+  const finder = Object.assign(mkEl(), {parentElement: actions, innerHTML: 'Im Finder zeigen', disabled: false});
+  for (const button of [btn, finder]) {
+    actions.appendChild(button);
+    actions.appendChild(Object.assign(mkEl(), {className: 'err', parentElement: actions}));
+  }
+  const messageFor = button => button.nextElementSibling;
+  const requests = [], finish = [];
+  globalThis.fetch = (url, opts) => { requests.push([url, JSON.parse(opts.body)]); return new Promise(resolve => finish.push(resolve)); };
+  const first = openFile(5, false, btn, 2);
+  const duplicate = openFile(5, false, btn, 2);
+  const other = openFile(5, true, finder);
+  const waiting = {disabled: btn.disabled, busy: btn.attrs['aria-busy'], text: btn.textContent,
+                   finder: finder.textContent, requestCount: requests.length, cleared: messageFor(btn).textContent};
+  finish[0]({ok: false, status: 404, json: async () => ({error: '<img src=x> Datei fehlt'})});
+  await first; await duplicate;
+  const error = {text: messageFor(btn).textContent,
+                 restored: btn.innerHTML, disabled: btn.disabled, busy: btn.attrs['aria-busy']};
+  finish[1]({ok: true, status: 200, json: async () => ({ok: true})});
+  await other;
+  const afterBoth = {failed: messageFor(btn).textContent, successful: messageFor(finder).textContent,
+    distinct: messageFor(btn) !== messageFor(finder),
+    adjacent: btn.nextElementSibling === messageFor(btn) && finder.nextElementSibling === messageFor(finder)};
+  globalThis.fetch = async () => ({ok: true, status: 200, json: async () => ({ok: true})});
+  await openFile(5, true, finder);
+  const afterRetry = {failed: messageFor(btn).textContent, successful: messageFor(finder).textContent,
+    regions: actions.children.filter(child => child.className === 'err').length};
+  console.log(JSON.stringify({waiting, error, requests, afterBoth, afterRetry}));
+})();
+""")
+    assert result["waiting"] == {"disabled": True, "busy": "true", "text": "Öffnet …",
+                                  "finder": "Wird im Finder gezeigt …", "requestCount": 2, "cleared": ""}
+    assert result["error"] == {"text": "<img src=x> Datei fehlt",
+                               "restored": "<b>Öffnen</b>", "disabled": False}
+    assert result["requests"] == [["/api/open", {"id": 5, "reveal": False, "part": 2}],
+                                   ["/api/open", {"id": 5, "reveal": True}]]
+    assert result["afterBoth"] == {"failed": "<img src=x> Datei fehlt", "successful": "", "distinct": True,
+                                   "adjacent": True}
+    assert result["afterRetry"] == {"failed": "<img src=x> Datei fehlt", "successful": "", "regions": 2}
+
+
+def test_ui_reserves_a_separate_adjacent_live_region_for_each_native_action():
+    hit = ui_hit(kind="mail", pdf=False, part_no=2, part_kind="word", part_name="Brief.docx",
+                 links=[{"part_no": 3, "name": "Vertrag.pdf", "file_id": 9}])
+    row = run_ui(json.dumps([hit]), "console.log(JSON.stringify(HITS.map(hitRow)));")[0]
+    pairs = re.findall(r'<button[^>]*data-native-action[^>]*aria-describedby="([^"]+)"[^>]*>.*?</button>'
+                       r'<span class="err" data-action-message="true" id="([^"]+)" role="status" '
+                       r'aria-live="polite" aria-atomic="true"></span>', row)
+    assert len(pairs) == row.count("data-native-action") == 4
+    assert len({message_id for _, message_id in pairs}) == 4
+    assert all(message_id in described_by.split() for described_by, message_id in pairs)
+
+
+def test_ui_native_open_reuses_reserved_region_and_preserves_existing_description():
+    result = run_ui("[]", r"""
+(async () => {
+  const actions = mkEl();
+  const btn = Object.assign(mkEl(), {parentElement: actions, innerHTML: 'Öffnen'});
+  btn.setAttribute('aria-describedby', 'availability-5 reserved-message');
+  const reserved = Object.assign(mkEl(), {id: 'reserved-message', className: 'err', parentElement: actions});
+  reserved.setAttribute('data-action-message', 'true');
+  actions.appendChild(btn); actions.appendChild(reserved);
+  globalThis.fetch = async () => ({ok: false, status: 404, json: async () => ({error: 'Datei fehlt'})});
+  await openFile(5, false, btn);
+  console.log(JSON.stringify({children: actions.children.length, text: reserved.textContent,
+    description: btn.getAttribute('aria-describedby'), same: btn.nextElementSibling === reserved}));
+})();
+""")
+    assert result == {"children": 2, "text": "Datei fehlt", "description": "availability-5 reserved-message",
+                      "same": True}
+
+
+def test_ui_native_actions_reject_non_integer_identifiers():
+    result = run_ui("[]", r"""
+(async () => {
+  const actions = mkEl(), btn = Object.assign(mkEl(), {parentElement: actions});
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; return {ok: true, json: async () => ({ok: true})}; };
+  for (const id of [true, '5', 1.5, 0, -1, NaN]) await openFile(id, false, btn);
+  for (const part of [true, '2', 1.5, 0, -1, NaN]) await openFile(5, false, btn, part);
+  console.log(JSON.stringify({calls}));
+})();
+""")
+    assert result == {"calls": 0}

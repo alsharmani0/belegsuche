@@ -126,6 +126,7 @@ function mkEl(id) {
     get textContent() { return this.innerHTML; },
     set textContent(value) { this.innerHTML = String(value); },
     addEventListener(name, handler) { this.events[name] = handler; },
+    focus() { document.activeElement = this; },
     appendChild(child) { this.children.push(child); },
     querySelector() { return null; }};
 }
@@ -187,3 +188,31 @@ def test_ui_empty_search_clears_hits_and_reports_unavailable_status():
     assert "alte-suche.pdf" in result["previous"]
     assert result["results"] == ""
     assert result["meta"] == "Status nicht erreichbar – läuft „belegsuche start“ noch?"
+
+
+def test_unknown_term_action_preserves_recognized_phrase_and_returns_focus():
+    result = run_ui(r"""
+    (async () => {
+      const remaining = '"Wartung Süd" 1.234,56 €';
+      const query = 'Quarznozzle ' + remaining;
+      handler = async () => ok({...answer, total: 1, query, query_without_unknown: remaining,
+        terms: [{source: 'Quarznozzle', known: false}, {source: '"Wartung Süd"', known: true},
+                {source: '1.234,56 €', known: true}]});
+      $('q').value = query;
+      await search();
+      const note = $('query-explanation').textContent, label = $('remove-unknown').textContent;
+      const requested = [];
+      handler = async (url) => {
+        requested.push(new URL(url, 'http://localhost').searchParams.get('q'));
+        return ok({...answer, total: 1, terms: []});
+      };
+      $('remove-unknown').events.click();
+      await new Promise(resolve => setImmediate(resolve));
+      console.log(JSON.stringify({note, label, requested, hidden: $('query-note').hidden,
+                                  focused: document.activeElement.id, value: $('q').value}));
+    })();
+    """)
+    remaining = '"Wartung Süd" 1.234,56 €'
+    assert result == {"note": 'Treffer für "Wartung Süd", 1.234,56 €. „Quarznozzle“ wurde nicht gefunden.',
+                      "label": "Quarznozzle entfernen", "requested": [remaining],
+                      "hidden": True, "focused": "q", "value": remaining}

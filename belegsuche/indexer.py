@@ -14,11 +14,14 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
 import os
 import sqlite3
 import stat
 import time
 import unicodedata
+import weakref
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from multiprocessing.context import SpawnContext, SpawnProcess
 from pathlib import Path
@@ -42,6 +45,7 @@ STALL_TIMEOUT_RETRY = 120    # zweiter Versuch einer hängenden Datei, allein: s
 HANG_LOG = "zeitlimit.log"   # Stapelspuren hängender Dateien, neben der Index-Datei (zur Fehlersuche)
 ROOT_LOST_MSG = ("Ordner nicht mehr erreichbar (SSD getrennt?) – Einlesen angehalten. "
                  "Nach dem Anschließen erneut starten.")
+_INDEX_LOCKS = weakref.WeakValueDictionary()
 
 
 def _ignored(name: str) -> bool:
@@ -248,7 +252,44 @@ def acquire_lock(db_path: str | Path, *, roots=()) -> IO:
         if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
             raise SystemExit("Einlesen läuft bereits (anderes Fenster?).") from e
         raise SystemExit(f"Sperre für den Index konnte nicht gesetzt werden: {e}") from e
+    _INDEX_LOCKS[(st.st_dev, st.st_ino)] = f
     return f
+
+
+@contextmanager
+def _processing_lock(con, root_ids: list[int] | None):
+    """Eigener neuer Aktivitätsmarker; die bestehende CLI-Startsperre bleibt unverändert."""
+    import fcntl
+    import tempfile
+    handle = None
+    marker = None
+    try:
+        row = con.execute("PRAGMA database_list").fetchone()
+        st = os.stat(row[2])
+        handle = _INDEX_LOCKS.get((st.st_dev, st.st_ino))
+        if handle is not None and handle.closed:
+            handle = None
+        if handle is not None:
+            # Nur neue Dateien öffnen; niemals Inhalt einer vorgefundenen Lockdatei überschreiben.
+            # Der Ordner wurde bereits durch acquire_lock außerhalb der eingelesenen Wurzeln gewählt.
+            marker = tempfile.NamedTemporaryFile(mode="w+", encoding="utf-8", suffix=".active",
+                                                prefix=f"{st.st_dev}-{st.st_ino}-", dir=Path(handle.name).parent)
+            fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            json.dump({"format": "belegsuche-index-activity-v1", "pid": os.getpid(),
+                       "root_ids": root_ids}, marker)
+            marker.flush()
+    except OSError:
+        # Eine fehlende Anzeigeinformation darf das Einlesen nicht verändern.
+        if marker is not None:
+            with suppress(OSError):
+                marker.close()
+            marker = None
+    try:
+        yield
+    finally:
+        if marker is not None:
+            with suppress(OSError):
+                marker.close()
 
 
 # --- Ordner durchgehen -------------------------------------------------------------------
@@ -975,19 +1016,20 @@ def process_pending(con, engine_name: str = "apple", limit: int | None = None,
     ps = ProcessStats()
     t_start = time.time()
     _reset_crashed(con, root_ids)
-    todo = _todo(con, ps, limit, root_ids)
-    prog = _Progress(con, ps, len(todo), log)
-    if todo:
-        if workers > 1 and engine is None:
-            _process_parallel(con, todo, engine_name, workers, prog)
-        else:
-            if engine is None:
-                from .ocr import make_engine
-                engine = make_engine(engine_name)
-            _process_sequential(con, todo, engine, prog)
-    if prog.unbumped:
-        prog.bump()
-        con.commit()
+    with _processing_lock(con, root_ids):
+        todo = _todo(con, ps, limit, root_ids)
+        prog = _Progress(con, ps, len(todo), log)
+        if todo:
+            if workers > 1 and engine is None:
+                _process_parallel(con, todo, engine_name, workers, prog)
+            else:
+                if engine is None:
+                    from .ocr import make_engine
+                    engine = make_engine(engine_name)
+                _process_sequential(con, todo, engine, prog)
+        if prog.unbumped:
+            prog.bump()
+            con.commit()
     ps.seconds = time.time() - t_start
     return ps
 

@@ -12,7 +12,7 @@ and search rules for German documents. Originals stay unchanged.*
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dunkel.jpg">
-  <img src="docs/screenshot.png" alt="Belegsuche im Browser: Die Suche nach Heizungswartung zeigt PDF- und Bildtreffer mit Fundstelle, Ordner und Dateiaktionen.">
+  <img src="docs/screenshot.png" alt="Suche nach Heizungswartung mit zwei gleichnamigen Scans aus verschiedenen Ordnern und einem Mail-Anhang mit Fundstelle auf Seite 2.">
 </picture>
 
 *Beispiel mit fiktiven Belegen. Die Oberfläche folgt dem hellen oder dunklen Erscheinungsbild des Systems.
@@ -24,12 +24,15 @@ Mit ⌘ K springt man ins Suchfeld, mit Esc zurück zur Ordnerübersicht.*
 - **Für deutsche Belege gebaut**: `1.234,56 €` = `1234,56` · `RE-2021/00487` = `2021-00487` = `RE 2021 00487` ·
   `Müller` = `Mueller` · `Musterstraße` = `Musterstr.` · `Heizung` findet `Heizungswartung` ·
   `Hausmeister` findet `Hauswart` · Tippfehler wie `Schornsteinfger` werden toleriert.
-- **Treffer** mit Dateiname, Ordner, Seite und markiertem Textausschnitt; Öffnen oder im Finder zeigen per Klick.
-- **E-Mails mit Anhängen**: Ein Treffer in einer Mail nennt Betreff, Absender und Datum und, falls die Fundstelle
-  in einem Anhang liegt, den Anhang und die Seite darin („Anhang 2: Rechnung.pdf, Seite 3/5“). In der Oberfläche
+- **Trefferliste.** Die Suche zeigt zunächst bis zu 30 Treffer. Mit „Weitere Treffer anzeigen“ lässt sich
+  die Liste verlängern. Gleichnamige Dateien tragen den unterscheidenden Ordner im Titel. Weitere Ablageorte
+  lassen sich am Treffer aufklappen. Ist ein Ordner offline, aktualisiert „Erneut prüfen“ nach dem Anschließen
+  die bereits angezeigten Treffer.
+- **E-Mails mit Anhängen.** Liegt die Fundstelle in einem Anhang, stehen dessen Name und bei mehrseitigen
+  Dokumenten die Seite im Titel. Darunter folgen Betreff, Absender und Datum der Mail. In der Oberfläche
   öffnet „Mail öffnen“ die `.eml` mit Apple Mail. „Anhang öffnen“ legt eine schreibgeschützte Kopie des Anhangs in
-  einen eigenen Ordner im System-Temp (nie neben die Mail) und öffnet sie; „Seite 3 im Browser“ zeigt PDF-Anhänge
-  direkt an der Fundstelle. Nur unterstützte Anhänge, deren Inhalt noch zum Index passt, lassen sich öffnen.
+  einen eigenen Ordner im System-Temp und öffnet sie. Bei PDF-Anhängen öffnet „Seite 3 anzeigen“
+  die Fundseite direkt im Browser. Nur unterstützte Anhänge, deren Inhalt noch zum Index passt, lassen sich öffnen.
   Kann macOS die Kopie nicht als „aus dem Internet geladen“ markieren, öffnet Belegsuche sie nicht. Beim Beenden
   werden eigene, unveränderte Kopien entfernt. Beim nächsten Start kommen dafür nur verwaiste Kopien über
   24 Stunden mit Besitznachweis infrage. Aktive Sitzungen, unbekannte Altordner und Archivwurzeln bleiben erhalten.

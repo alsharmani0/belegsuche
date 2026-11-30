@@ -326,7 +326,8 @@ NODE_SCENARIO = r"""
   fail(new TypeError('Failed to fetch')); await p1;
   res.stale = view();
 
-  const actions = mkEl(null), btn = {parentElement: actions};
+  const actions = mkEl(null), message = mkEl(null), btn = {nextElementSibling: message};
+  actions.appendChild(message);
   handler = async () => { throw new TypeError('Failed to fetch'); };
   await openFile(1, false, btn);
   res.openOffline = actions.children.map(c => c.textContent);
@@ -342,13 +343,6 @@ NODE_SCENARIO = r"""
   console.log(JSON.stringify(res));
 })();
 """
-
-
-def test_ui_script_handles_failed_fetch():
-    script = re.search(r"<script>(.*)</script>", UI, re.S).group(1)
-    body = script.split("async function search()")[1]
-    assert "Suche fehlgeschlagen" in body and "läuft „belegsuche start“ noch?" in script
-    assert "resp.ok" in body and "catch" in body
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node nicht installiert")

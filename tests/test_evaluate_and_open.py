@@ -240,7 +240,8 @@ def test_ui_shows_open_failure(server):
              f"json: async () => ({json.dumps(payload)})}});\n")
     scenario = """
 (async () => {
-  const actions = mkEl(), btn = {parentElement: actions};
+  const actions = mkEl(), message = Object.assign(mkEl(), {className: 'err'}), btn = {nextElementSibling: message};
+  actions.appendChild(message);
   await openFile(1, false, btn);
   console.log(JSON.stringify(actions.children.map(c => [c.className, c.textContent])));
 })();

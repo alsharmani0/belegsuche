@@ -22,6 +22,7 @@ nennt den Anhang und die Seite darin; die Seiten verschiedener Anhänge stärken
 from __future__ import annotations
 
 import bisect
+import hashlib
 import heapq
 import html
 import math
@@ -76,6 +77,7 @@ class Group:
     df: int = 0
     parts: list = field(default_factory=list)   # Kompositum: Teile, die getrennt vorkommen dürfen
     factor: float = 1.0                         # < 1: Umfangsangabe ("alle Häuser") statt Suchbegriff
+    spans: list[tuple[int, int]] = field(default_factory=list)  # Zeichenbereiche in der Originalanfrage
 
     def compile(self) -> None:
         """Alternativen nach Art sortieren – schneller Abgleich pro Seite."""
@@ -140,6 +142,9 @@ class Hit:
     links: list[dict] = field(default_factory=list)
     # Haupttreffer und Dubletten mit ihrer eigenen Fundseite (bei Mail-Anhängen auch der Teilseite).
     locations: list[HitLocation] = field(default_factory=list)
+    folder_hint: str = ""    # gegenüber gleichnamigen Treffern eindeutiger Ordnersuffix
+    indexing_status: str = "done"
+    root_online: bool = True
 
     @property
     def fullpath(self) -> str:
@@ -153,6 +158,16 @@ class SearchResponse:
     unknown: list[str]
     candidates: int
     ms: float
+    total: int = 0
+    ranking: str = ""
+    limited: bool = False     # Kandidatenauswahl oder Treffergrenze: keine vollständige Ergebnisliste
+    terms: list[dict] = field(default_factory=list)
+    query_without_unknown: str = ""
+
+
+class _CandidatePages(set):
+    """Seitenmenge mit Hinweis, ob eine der Kandidatenabfragen begrenzt wurde."""
+    limited = False
 
 
 class Vocab:
@@ -405,17 +420,32 @@ def parse_query(query: str) -> list[Group]:
     """Zerlegt die Anfrage in Teile – noch ohne Tippfehler-/Wortteil-Erweiterung."""
     groups: list[Group] = []
     q = fold(query.translate(_QUOTES))
+    # Normalisierung kann die Länge ändern (Ä -> ae, ß -> ss).
+    # Kombinierende Zeichen bleiben mit ihrem Grundzeichen verbunden. Nur bei exakt übereinstimmender
+    # Normalisierung liefern wir Bereiche; andernfalls ist eine automatische Entfernung nicht sicher.
+    mapped, positions = [], []
+    for cluster in re.finditer(r".[\u0300-\u036f]*", query, re.S):
+        piece = fold(cluster.group().translate(_QUOTES))
+        mapped.append(piece)
+        positions.extend([(cluster.start(), cluster.end())] * len(piece))
+    safe_spans = "".join(mapped) == q
+
+    def add(group: Group, start: int, end: int) -> None:
+        if safe_spans and start < end:
+            group.spans = [(positions[start][0], positions[end - 1][1])]
+        groups.append(group)
+
     for m in re.finditer(r'"([^"]+)"', q):
         ws = words(m.group(1))
         if ws:
-            groups.append(Group(m.group(1), "phrase", {" ".join(ws): 1.0}))
+            add(Group(m.group(1), "phrase", {" ".join(ws): 1.0}), m.start(), m.end())
     q = re.sub(r'"[^"]*"', lambda m: " " * len(m.group()), q)
     q = q.replace('"', " ")
     for s, e, toks in dates(q):
         if q[s:e].strip() == "":
             continue
         alts = {toks[0]: 1.0, toks[1]: 0.35} if toks[0].startswith("0dt") else {toks[0]: 1.0}
-        groups.append(Group(q[s:e].strip(), "date", alts))
+        add(Group(q[s:e].strip(), "date", alts), s, e)
         q = _mask(q, s, e)
     for s, e, toks in amounts(q):
         if q[s:e].strip() == "":
@@ -423,10 +453,13 @@ def parse_query(query: str) -> list[Group]:
         alts = {toks[0]: 1.0}
         if len(toks) > 1 and toks[0].endswith("c00"):
             alts[toks[1]] = 0.9
-        groups.append(Group(q[s:e].strip(), "amount", alts))
+        group = Group(q[s:e].strip(), "amount", alts)
+        add(group, s, e)
         q = _mask(q, s, e)
         cur = _CUR_AFTER_RE.match(q, e) or _CUR_BEFORE_RE.search(q, 0, s)
         if cur:
+            if group.spans:
+                group.spans = [(positions[min(s, cur.start())][0], positions[max(e, cur.end()) - 1][1])]
             q = _mask(q, cur.start(), cur.end())
     for m in _CUR_NUM_RE.finditer(q):       # "Euro 500": ein Betrag, "euro" ist kein eigener Suchbegriff
         num = m.group(1)
@@ -434,28 +467,28 @@ def parse_query(query: str) -> list[Group]:
                 " ".join(words(m.group())): 1.0}      # so im Beleg geschrieben (dort nicht als Betrag erkannt)
         if num.isdigit():
             alts[num] = 0.9
-        groups.append(Group(m.group().strip(), "amount", alts))
+        add(Group(m.group().strip(), "amount", alts), m.start(), m.end())
         q = _mask(q, m.start(), m.end())
     for m in _THOUSANDS_RE.finditer(q):     # "2.500" = Betrag (oder Nummer)
         n = _integer_text(m.group(1).replace(".", ""))
-        groups.append(Group(m.group(1), "amount", {f"{AMT}{n}": 1.0, f"{ID}{n}": 0.9}))
+        add(Group(m.group(1), "amount", {f"{AMT}{n}": 1.0, f"{ID}{n}": 0.9}), m.start(), m.end())
         q = _mask(q, m.start(), m.end())
     for m in _GLUED_RE.finditer(q):         # "Mühlenstr.40" = Straße + Hausnummer
         word, num = m.group(1), m.group(3)
-        groups.append(Group(word, "word", {word: 1.0}))
+        add(Group(word, "word", {word: 1.0}), m.start(1), m.end(1))
         joined = word + num
         alts = {num: 1.0, joined: 1.0}
         for t in id_tokens_for(joined):
             alts[t] = 1.0
-        groups.append(Group(num, "number", alts))
+        add(Group(num, "number", alts), m.start(3), m.end(3))
         q = _mask(q, m.start(), m.end())
     for m in _YEARS_RE.finditer(q):         # "2024/2025", "2024/25" = Zeitraum, keine Nummer
         y1, y2 = m.group(1), m.group(2)
         if len(y2) == 2:
             if int(y2) != (int(y1) + 1) % 100:
                 if 1 <= int(y2) <= 12:      # "2020-12" = Dezember 2020 (oder so geschriebene Nummer)
-                    groups.append(Group(f"{y1}-{y2}", "date", {f"{MO}{y1}{y2}": 1.0, f"{y1} {y2}": 1.0,
-                                                               f"{ID}{y1}{y2}": 1.0}))
+                    add(Group(f"{y1}-{y2}", "date", {f"{MO}{y1}{y2}": 1.0, f"{y1} {y2}": 1.0,
+                                                    f"{ID}{y1}{y2}": 1.0}), m.start(), m.end())
                     q = _mask(q, m.start(), m.end())
                 continue                    # sonst eine Nummer ("2021/37") – siehe unten
             y2 = str(int(y1) + 1)
@@ -466,14 +499,14 @@ def parse_query(query: str) -> list[Group]:
         if int(y2) == int(y1) + 1:          # so wie im Beleg geschrieben: "2024/25" (auch als Nummer 2021/22)
             alts[f"{y1} {y2[2:]}"] = 1.0
             alts[f"{ID}{y1}{y2[2:]}"] = 1.0
-        groups.append(Group(f"{y1}/{y2}", "date", alts))
+        add(Group(f"{y1}/{y2}", "date", alts), m.start(), m.end())
         q = _mask(q, m.start(), m.end())
     for m in _FLOOR_RE.finditer(q):         # "1. Etage", "3. OG"
-        groups.append(Group(f"{int(m.group(1))}. etage", "number", _floor_alts(int(m.group(1)))))
+        add(Group(f"{int(m.group(1))}. etage", "number", _floor_alts(int(m.group(1)))), m.start(), m.end())
         q = _mask(q, m.start(), m.end())
     for m in _ORD_FLOOR_RE.finditer(q):     # "erste Etage"
         n = next(k for k, ws in _ORDINALS.items() if m.group(1) in ws)
-        groups.append(Group(f"{n}. etage", "number", _floor_alts(n)))
+        add(Group(f"{n}. etage", "number", _floor_alts(n)), m.start(), m.end())
         q = _mask(q, m.start(), m.end())
     for m in _ADDR_RE.finditer(q):          # "Musterstädter Weg 7" = Straße + Hausnummer als Einheit
         street, num, letter = m.group(1), m.group(2), m.group(3)
@@ -483,9 +516,10 @@ def parse_query(query: str) -> list[Group]:
             head = None
         if head:                          # "Muster Str. 12" = "Musterstr. 12" (wie street_tokens im Index)
             street = head[0] + street
-            groups.append(Group(street, "word", {street: 1.0}))
+            add(Group(street, "word", {street: 1.0}), head[1], m.end(1))
             mask_from = head[1]
-        groups.append(Group(f"{street} {num}{letter or ''}", "number", _address_alts(street, num, letter)))
+        add(Group(f"{street} {num}{letter or ''}", "number", _address_alts(street, num, letter)),
+            m.start(2), m.end())
         q = _mask(q, mask_from, m.end())
     for m in ID_SEP_RE.finditer(q):
         toks = id_tokens_for(_compact(m.group(1)))
@@ -498,7 +532,7 @@ def parse_query(query: str) -> list[Group]:
         if len(parts) > 1:
             alts[" ".join(parts)] = 1.0
         alts[toks[0] + "*"] = 0.7
-        groups.append(Group(m.group(1), "id", alts))
+        add(Group(m.group(1), "id", alts), m.start(), m.end())
         q = _mask(q, m.start(), m.end())
     for m in _PREFIX_ID_RE.finditer(q):     # "RE 9142", "Kd 12345678" = Nummer mit Kürzel davor
         pre, num = m.group(1), m.group(2)
@@ -506,13 +540,16 @@ def parse_query(query: str) -> list[Group]:
             continue
         if pre not in ID_PREFIXES and not re.search(rf"(?<![^\W\d_]){pre.upper()}(?![^\W\d_])", query):
             continue                        # "Dach 800": Suchwort + Zahl (Betrag/Nummer), kein Kürzel
-        groups.append(Group(f"{pre} {num}", "id", {f"{ID}{pre}{num}": 1.0, f"{pre} {num}": 1.0,
-                                                   f"{ID}{num}": 0.9, num: 0.85}))
+        add(Group(f"{pre} {num}", "id", {f"{ID}{pre}{num}": 1.0, f"{pre} {num}": 1.0,
+                                        f"{ID}{num}": 0.9, num: 0.85}), m.start(), m.end())
         q = _mask(q, m.start(), m.end())
     toks = WORD_RE.findall(q)
     scope = {toks[i + 1] for i, t in enumerate(toks[:-1]) if t in QUANTIFIERS}
     content = [t for t in toks if t not in STOPWORDS] or toks
-    for t in content:
+    for m in WORD_RE.finditer(q):
+        t = m.group()
+        if t not in content:
+            continue
         if any(c.isdecimal() for c in t) and any(c.isalpha() for c in t):
             idt = id_tokens_for(t)
             alts = {t: 1.0}
@@ -520,19 +557,81 @@ def parse_query(query: str) -> list[Group]:
                 alts[x] = 1.0 if i == 0 else 0.95
             if idt:
                 alts[idt[0] + "*"] = 0.7
-            groups.append(Group(t, "id", alts))
+            add(Group(t, "id", alts), m.start(), m.end())
         elif is_decimal(t):
-            groups.append(Group(t, "number", _number_alts(t)))
+            add(Group(t, "number", _number_alts(t)), m.start(), m.end())
         elif t.isdigit() or any(c.isdigit() for c in t):
-            groups.append(Group(t, "word", {t: 1.0}))   # exotische Ziffern: nur wörtlich
+            add(Group(t, "word", {t: 1.0}), m.start(), m.end())   # exotische Ziffern: nur wörtlich
         else:
-            groups.append(Group(t, "word", {t: 1.0}, factor=SCOPE_FACTOR if t in scope else 1.0))
-    seen, out = set(), []
+            add(Group(t, "word", {t: 1.0}, factor=SCOPE_FACTOR if t in scope else 1.0), m.start(), m.end())
+    seen, out = {}, []
     for g in groups:                        # "Heizung Heizung" zählt einmal
         if (g.kind, g.label) not in seen:
-            seen.add((g.kind, g.label))
+            seen[(g.kind, g.label)] = g
             out.append(g)
+        else:
+            seen[(g.kind, g.label)].spans.extend(g.spans)
     return out
+
+
+def _query_terms(query: str, unknown: list[str], groups: list[Group]) -> tuple[list[dict], str]:
+    """Originalbegriffe und sichere Entfernung; keine Rekonstruktion aus normalisierten Labels."""
+    terms, remove = [], []
+    protected = sorted(span for group in groups if group.label not in unknown for span in group.spans)
+    complete = True
+    for group in groups:
+        spans = sorted(set(group.spans))
+        known = group.label not in unknown
+        if not known:
+            # Ein Parsermuster kann über bereits maskierte Teile greifen (z. B. eine Nummer vor einem
+            # Betrag). Erkannte Nachbarbegriffe dürfen beim Entfernen niemals mit verschwinden.
+            for start, end in protected:
+                spans = [(left, min(right, start)) for left, right in spans if left < start] + \
+                        [(max(left, end), right) for left, right in spans if right > end]
+            spans = sorted((s, e) for s, e in spans if query[s:e].strip())
+        terms.append({"known": known, "source": query[spans[0][0]:spans[0][1]] if spans else group.label,
+                      "position": spans[0][0] if spans else len(query)})
+        if not known:
+            # Wenn auch nur ein unbekannter Begriff nicht sicher abgrenzbar ist, keine Teilbereinigung.
+            if not spans:
+                complete = False
+            remove.extend(spans)
+    keep, position = [], 0
+    for start, end in sorted(remove):
+        if start > position:
+            keep.append(query[position:start])
+        position = max(position, end)
+    keep.append(query[position:])
+    terms.sort(key=lambda term: term["position"])
+    return [{"source": term["source"], "known": term["known"]} for term in terms], \
+        "".join(keep).strip() if complete else query
+
+
+def _folder_hints(paths: list[tuple[int, str, str]]) -> dict[int, str]:
+    """Kürzeste eindeutige Ordnersuffixe ausschließlich unter tatsächlich gleichnamigen Treffern."""
+    by_name = defaultdict(list)
+    for file_id, root, relpath in paths:
+        full = os.path.join(root, relpath)
+        filename = unicodedata.normalize("NFC", os.path.basename(full)).casefold()
+        parts = Path(os.path.dirname(full)).parts
+        by_name[filename].append((file_id, parts))
+    result = {}
+    for entries in by_name.values():
+        if len(entries) < 2:
+            continue
+        normalized = {fid: tuple(unicodedata.normalize("NFC", p).casefold() for p in parts)
+                      for fid, parts in entries}
+        for fid, parts in entries:
+            for length in range(1, len(parts) + 1):
+                suffix = normalized[fid][-length:]
+                if all(suffix != other[-length:] for other_id, other in normalized.items() if other_id != fid):
+                    result[fid] = str(Path(*parts[-length:]))
+                    break
+            else:
+                # Identischer tatsächlicher Pfad aus überlappenden Wurzeln: der vollständige Pfad ist
+                # die ehrliche Bezeichnung; einen nicht vorhandenen Unterschied erfinden wir nicht.
+                result[fid] = str(Path(*parts))
+    return result
 
 
 def _plural_variants(t: str, vocab: Vocab) -> list[str]:
@@ -644,7 +743,7 @@ def expand(groups: list[Group], vocab: Vocab, synonyms: dict[str, dict[str, floa
         t = g.label if g.label in g.alts else next(iter(g.alts))
         alts = _word_alts(t, vocab, synonyms)
         alts.update({a: w for a, w in g.alts.items() if a not in alts})
-        g2 = Group(g.label, g.kind, alts, factor=g.factor)
+        g2 = Group(g.label, g.kind, alts, factor=g.factor, spans=g.spans)
         # Kompositum: Teile dürfen auch getrennt (und in eigenen Varianten)
         # vorkommen – "Müllgebühren" findet "Abfallentsorgung … Gebühren", "Türöffnung" die "Öffnung der Wohnungstür"
         if len(t) >= 8:
@@ -873,8 +972,11 @@ class Searcher:
 
     def prepare(self, con, query: str) -> tuple[list[Group], list[str], Vocab]:
         """Anfrage zerlegen, erweitern, Häufigkeiten bestimmen. Rückgabe: (aktive Teile, unbekannte, Wortschatz)."""
+        return self._prepare(con, parse_query(query))
+
+    def _prepare(self, con, parsed: list[Group]) -> tuple[list[Group], list[str], Vocab]:
         vocab = self.vocab(con)
-        groups = expand(parse_query(query), vocab, self.synonyms)
+        groups = expand(parsed, vocab, self.synonyms)
         n = max(vocab.n_pages, 1)
         unknown, live = [], []
         for g in groups:
@@ -893,15 +995,16 @@ class Searcher:
             live = [g for g in live if id(g) in keep]
         return live, unknown, vocab
 
-    def search(self, query: str, limit: int = 30, *, snapshot: sqlite3.Connection | None = None) -> SearchResponse:
+    def search(self, query: str, limit: int = 30, *, offset: int = 0,
+               snapshot: sqlite3.Connection | None = None) -> SearchResponse:
         """Über denselben Indexstand suchen, vom ersten Kandidaten bis zum fertigen Textausschnitt."""
         t0 = time.time()
         if snapshot is not None:
-            return self._search(snapshot, query, limit, t0)
+            return self._search(snapshot, query, limit, offset, t0)
         con = self._connect()
         try:
             con.execute("BEGIN")
-            return self._search(con, query, limit, t0)
+            return self._search(con, query, limit, offset, t0)
         finally:
             con.close()
 
@@ -963,17 +1066,20 @@ class Searcher:
         return self._doc_index
 
     def _candidates(self, con, live: list[Group]) -> set[int]:
+        cands = _CandidatePages()
+
         def fetch(expr: str, df: int) -> list[int]:
             # BM25-Sortierung in SQLite kostet Zeit proportional zur Trefferzahl; bei sehr
             # allgemeinen Begriffen nehmen wir die zuletzt eingelesenen Seiten und sortieren selbst.
             order = "bm25(fts, 2.0, 1.0)" if df <= BM25_MAX_DF else "rowid DESC"
+            if df > CANDIDATE_LIMIT:
+                cands.limited = True
             return [r[0] for r in con.execute(
                 f"SELECT rowid FROM fts WHERE fts MATCH ? ORDER BY {order} LIMIT ?", (expr, CANDIDATE_LIMIT))]
 
         def count(expr: str) -> int:
             return con.execute("SELECT count(*) FROM fts WHERE fts MATCH ?", (expr,)).fetchone()[0]
 
-        cands: set[int] = set()
         and_df = 0
         if len(live) > 1:
             expr = " AND ".join(_group_expr(g) for g in live)
@@ -993,6 +1099,8 @@ class Searcher:
                 c = con.execute("SELECT count(*) FROM fts_doc WHERE fts_doc MATCH ?", (expr,)).fetchone()[0]
                 if not c:
                     return []
+                if c > CANDIDATE_LIMIT:
+                    cands.limited = True
                 order = "bm25(fts_doc)" if c <= BM25_MAX_DF else "rowid DESC"
                 return [r[0] for r in con.execute(
                     f"SELECT rowid FROM fts_doc WHERE fts_doc MATCH ? ORDER BY {order} LIMIT ?",
@@ -1006,11 +1114,15 @@ class Searcher:
             fid_list = list(fids)
             for chunk in range(0, len(fid_list), 400):
                 files_expr = " OR ".join(_q(f"{dbm.FILE_TOKEN}{f}") for f in fid_list[chunk:chunk + 400])
-                cands.update(r[0] for r in con.execute(
+                found = list(con.execute(
                     "SELECT rowid FROM fts WHERE fts MATCH ? LIMIT ?",
-                    (f"({files_expr}) AND ({any_group})", MAX_CANDIDATES)))
+                    (f"({files_expr}) AND ({any_group})", MAX_CANDIDATES + 1)))
+                if len(found) > MAX_CANDIDATES:
+                    cands.limited = True
+                cands.update(r[0] for r in found[:MAX_CANDIDATES])
         for g in sorted(live, key=lambda g: g.df):
             if len(cands) >= MAX_CANDIDATES:
+                cands.limited = True
                 break
             if g.df <= GROUP_FETCH_MAX_DF:
                 cands.update(r[0] for r in con.execute("SELECT rowid FROM fts WHERE fts MATCH ?", (_group_expr(g),)))
@@ -1018,13 +1130,19 @@ class Searcher:
                 cands.update(fetch(_group_expr(g), g.df))
         return cands
 
-    def _search(self, con, query: str, limit: int, t0: float) -> SearchResponse:
-        if not parse_query(query):
-            return SearchResponse(query, [], [], 0, 0.0)
-        live, unknown, _ = self.prepare(con, query)
+    def _search(self, con, query: str, limit: int, offset: int, t0: float) -> SearchResponse:
+        parsed = parse_query(query)
+        if not parsed:
+            return SearchResponse(query, [], [], 0, 0.0, query_without_unknown=query)
+        live, unknown, _ = self._prepare(con, parsed)
+        query_terms, query_without_unknown = _query_terms(query, unknown, parsed)
         if not live:
-            return SearchResponse(query, [], unknown, 0, (time.time() - t0) * 1000)
-        candidate_pages = list(self._candidates(con, live))
+            return SearchResponse(query, [], unknown, 0, (time.time() - t0) * 1000,
+                                  terms=query_terms, query_without_unknown=query_without_unknown)
+        candidates = self._candidates(con, live)
+        candidate_pages = list(candidates)
+        # Die Kandidatenwahl meldet ihre vorhandenen Grenzen selbst, ohne weiteren Bestandsscan.
+        limited = getattr(candidates, "limited", False)
         total_imp = sum(g.importance for g in live)
 
         # 1. Jede Kandidatenseite bewerten
@@ -1045,7 +1163,8 @@ class Searcher:
                 if any(ws):
                     pages[rid] = (ws, terms, padded, ptoks)
         if not pages:
-            return SearchResponse(query, [], unknown, len(candidate_pages), (time.time() - t0) * 1000)
+            return SearchResponse(query, [], unknown, len(candidate_pages), (time.time() - t0) * 1000,
+                                  limited=limited, terms=query_terms, query_without_unknown=query_without_unknown)
 
         # 2. Seiten ihren Dateien zuordnen
         meta: dict[int, dict] = {}
@@ -1094,7 +1213,7 @@ class Searcher:
             # Angezeigt wird die Seite, die selbst am meisten enthält – unter denen, deren Umfeld fast gleich gut passt
             win, own_s, _, best, best_W = max((c for c in cands_p if c[0] >= 0.97 * top_w), key=lambda c: (c[1], c[2]))
             files.append([top_w / total_imp, fid, best, best_W])
-        files.sort(key=lambda x: -x[0])
+        files.sort(key=lambda x: (-x[0], x[1]))
 
         # 4. Inhaltsgleiche Dateien zusammenfassen – vor dem Kürzen, sonst verdrängen viele Kopien andere Belege.
         #    Liegt die beste Seite einer Mail in einem Anhang (PDF, Bild, Word), zählt dessen Inhalt: dieselbe
@@ -1133,7 +1252,27 @@ class Searcher:
                 order.append(groups_by_sha[sha])
             if target is not None:
                 preferred.setdefault(id(groups_by_sha[sha]), target[1])
+        limited = limited or len(order) > TF_TOP
         order = order[:TF_TOP]
+
+        # Die Hauptkopie anhand der unveränderten Dateigewichte wählen. Der folgende Nähebonus
+        # sortiert die ganze Gruppe und darf einen gleich guten eigenständigen Beleg nicht verdrängen.
+        root_online: dict[str, bool] = {}
+
+        def available(m) -> bool:
+            if m["root"] not in root_online:
+                root_online[m["root"]] = os.path.isdir(m["root"])
+            return root_online[m["root"]] and os.path.exists(os.path.join(m["root"], m["relpath"]))
+
+        def main_copy(grp):
+            if len(grp) == 1:
+                return grp[0]
+            ok = [f for f in grp if meta[f[2]]["status"] == "done" and available(meta[f[2]])]
+            return next((f for f in ok if f[1] == preferred.get(id(grp))), None) \
+                or next((f for f in ok if best_part(f) is None and f[0] >= ok[0][0] - 1e-9), None) \
+                or next(iter(ok), None) or next((f for f in grp if available(meta[f[2]])), grp[0])
+
+        main_of = {id(grp): main_copy(grp) for grp in order}
 
         # 5. Nähe der Suchbegriffe zueinander (kleiner Bonus) und bei Gleichstand: Häufigkeit der Begriffe
         #    (BM25-artig) und Treffer im Ordner-/Dateinamen
@@ -1155,16 +1294,20 @@ class Searcher:
         # bei Gleichstand eine Datei vor einer Mail, die sie nur nennt (Platzhalter, Anhangname im Mailkopf)
         ranked = sorted(zip(order, tf_scores), key=lambda x: (-round(x[0][0][0] + 0.002 * x[1] / max_tf, 6),
                                                                 meta[x[0][0][2]]["kind"] == "mail",
-                                                                -(meta[x[0][0][2]]["mtime"] or 0)))
+                                                                -(meta[x[0][0][2]]["mtime"] or 0),
+                                                                x[0][0][1]))
         order = [grp for grp, _ in ranked]
 
-        # 6. Pro Gruppe eine erreichbare Kopie als Haupttreffer, auf limit kürzen
-        root_online: dict[str, bool] = {}
+        # 6. Titel über Seitengrenzen unterscheiden, Textausschnitte nur für die aktuelle Seite laden.
+        hints = _folder_hints([(main[1], meta[main[2]]["root"], meta[main[2]]["relpath"])
+                               for main in main_of.values()])
 
-        def available(m) -> bool:
-            if m["root"] not in root_online:
-                root_online[m["root"]] = os.path.isdir(m["root"])
-            return root_online[m["root"]] and os.path.exists(os.path.join(m["root"], m["relpath"]))
+        # Beim Nachladen auch gewechselte Hauptkopien und Hinweise erkennen; sie beeinflussen den
+        # sichtbaren Kontext über Seitengrenzen, selbst wenn alle Dublettengruppen unverändert sind.
+        signature = [(tuple(f[1] for f in grp), main_of[id(grp)][1],
+                      meta[main_of[id(grp)][2]]["root"], meta[main_of[id(grp)][2]]["relpath"],
+                      hints.get(main_of[id(grp)][1], "")) for grp in order]
+        ranking = hashlib.sha256(repr(signature).encode("utf-8")).hexdigest()
 
         def where(f) -> str:
             m = meta[f[2]]
@@ -1188,14 +1331,11 @@ class Searcher:
                 part_pages=bp[1] - bp[0] + 1 if bp else None)
 
         hits: list[Hit] = []
-        for grp in order[:limit]:
+        for grp in order[offset:offset + limit]:
             # eine seit dem Einlesen geänderte Kopie (Text veraltet) nur, wenn keine aktuelle erreichbar ist;
             # eine eigenständige Datei vor demselben Inhalt als Mail-Anhang (lässt sich direkt öffnen) – aber nur,
             # wenn sie genauso gut passt (der Absender einer Mail steht nicht in der Rechnung selbst)
-            ok = [f for f in grp if meta[f[2]]["status"] == "done" and available(meta[f[2]])]
-            main = next((f for f in ok if f[1] == preferred.get(id(grp))), None) \
-                or next((f for f in ok if best_part(f) is None and f[0] >= ok[0][0] - 1e-9), None) \
-                or next(iter(ok), None) or next((f for f in grp if available(meta[f[2]])), grp[0])
+            main = main_of[id(grp)]
             score, fid, rid, W = main
             m = meta[rid]
             text = con.execute("SELECT text FROM pages WHERE id = ?", (rid,)).fetchone()[0]
@@ -1209,12 +1349,15 @@ class Searcher:
                 # Mail: nur die Fundseite zählt (ein Foto im Anhang macht den PDF-Anhang daneben nicht zum Scan)
                 ocr=(m["source"] or "text") != "text" if m["kind"] == "mail" else bool(m["ocr_pages"]),
                 available=available(m), outdated=m["status"] != "done",
+                folder_hint=hints.get(fid, ""), indexing_status=m["status"],
+                root_online=root_online[m["root"]],
                 duplicates=[where(f) for f in grp if f is not main], kind=m["kind"],
                 locations=[location(main)] + [location(f) for f in grp if f is not main])
             if m["kind"] == "mail":
                 self._add_mail_fields(con, hit, best_part(main), m)
             hits.append(hit)
-        return SearchResponse(query, hits, unknown, len(candidate_pages), (time.time() - t0) * 1000)
+        return SearchResponse(query, hits, unknown, len(candidate_pages), (time.time() - t0) * 1000,
+                              len(order), ranking, limited, query_terms, query_without_unknown)
 
     @staticmethod
     def _container_name(con, file_id: int, mime_path: str | None) -> str | None:
